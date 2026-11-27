@@ -61,6 +61,14 @@ struct ejaApp: App {
         return CGSize(width: screen.width * 0.5, height: screen.height * 0.65)
     }
 
+    private var runningAjas: [AjaSummaryDTO] {
+        client.ajas.filter { $0.status == "running" }
+    }
+
+    private var isMenuBarActive: Bool {
+        client.status != "idle" || !runningAjas.isEmpty
+    }
+
     var body: some Scene {
         Window("eja", id: "main") {
             ContentView(client: client, ui: ui, updater: updater)
@@ -102,6 +110,48 @@ struct ejaApp: App {
                 .disabled(!client.isReady)
             }
         }
+
+        MenuBarExtra {
+            Text(client.isReady ? "eja · \(client.statusDetail)" : "eja · 连接中…")
+            if !runningAjas.isEmpty {
+                Divider()
+                Text("后台任务（\(runningAjas.count)）")
+                ForEach(runningAjas) { aja in
+                    Menu("\(aja.title) · \(aja.detail)") {
+                        Button("中止任务") {
+                            client.cancelAja(id: aja.id)
+                        }
+                    }
+                }
+            }
+            if !client.wakes.isEmpty {
+                Divider()
+                Text("守望提醒（\(client.wakes.count)）")
+            }
+            Divider()
+            Button("打开主窗口") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            Divider()
+            Button("退出界面（保持后台常驻）") {
+                NSApp.terminate(nil)
+            }
+            if client.isDaemonMode {
+                Button("停止后台守护并退出") {
+                    client.shutdown(wait: false, stopDaemon: true)
+                    NSApp.terminate(nil)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isMenuBarActive ? "sparkle" : "circle.inset.filled")
+                if !runningAjas.isEmpty {
+                    Text("\(runningAjas.count)")
+                }
+            }
+        }
+        .menuBarExtraStyle(.menu)
     }
 
     @MainActor

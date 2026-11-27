@@ -369,6 +369,7 @@ public final class HostClient: ObservableObject {
     public func shutdown(wait: Bool = true, stopDaemon: Bool = false) {
         manuallyShutdown = true
         if isDaemonMode && stopDaemon {
+            Self.bootoutLaunchAgent()
             _ = sendCommand(["cmd": "shutdown"])
         }
         connectionToken &+= 1
@@ -732,6 +733,17 @@ public final class HostClient: ObservableObject {
         } catch {
             // Fallback to detached spawn handled by caller.
         }
+    }
+
+    private nonisolated static func bootoutLaunchAgent() {
+        let uid = getuid()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = ["bootout", "gui/\(uid)/ai.eja.daemon"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
     }
 
     @discardableResult
