@@ -1,3 +1,4 @@
+use crate::aja::{AjaManager, AjaSpawnRequest, AjaSummary};
 use crate::config::{
     write_json_atomic, CapabilityConfig, CapabilityTransport, ConfigPatch, HostConfig,
     ProviderConfig, ProviderKind,
@@ -8,7 +9,7 @@ use crate::llm::{
     apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
     HttpBrain, ToolCall, ToolOutput,
 };
-use crate::mcp::CapabilityStatus;
+use crate::mcp::{execute_local_capability, CapabilityStatus};
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::{
@@ -28,7 +29,7 @@ use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -89,11 +90,16 @@ pub enum HostCommand {
     DismissWake {
         id: String,
     },
+    CancelAja {
+        id: u64,
+    },
     Shutdown,
     #[serde(skip)]
     SyncClient {
         client_id: u64,
     },
+    #[serde(skip)]
+    AjaFinished,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +140,8 @@ pub struct HostState {
     pub stream: Vec<StreamItem>,
     pub concerns: Vec<ConcernDto>,
     pub wakes: Vec<WakeAlarm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ajas: Vec<AjaSummary>,
 }
 
 pub struct HostRuntime {
@@ -145,7 +153,10 @@ pub struct HostRuntime {
     recall: recall::Recall,
     config: HostConfig,
     capabilities_bytes: Option<Vec<u8>>,
-    hands: Hands,
+    sandbox: Sandbox,
+    hands: Arc<Mutex<Hands>>,
+    ajas: AjaManager,
+    wake_tx: Option<Sender<Result<HostCommand, String>>>,
     next_capability_call: u64,
     oauth_tx: Sender<OAuthEvent>,
     oauth_rx: Receiver<OAuthEvent>,
@@ -230,6 +241,7 @@ impl HostRuntime {
             });
         let status = ("idle".into(), "在线".into());
         let cancel = Arc::clone(sandbox.cancel_flag());
+        let worker_sandbox = sandbox.with_cancel(Arc::new(AtomicBool::new(false)));
         let hands = Hands::open(
             data_dir.clone(),
             core_dir.clone(),
@@ -246,7 +258,10 @@ impl HostRuntime {
             recall: recall::Recall::new(memory),
             config,
             capabilities_bytes,
-            hands,
+            sandbox: worker_sandbox,
+            hands: Arc::new(Mutex::new(hands)),
+            ajas: AjaManager::new(),
+            wake_tx: None,
             next_capability_call: 0,
             oauth_tx,
             oauth_rx,
@@ -269,6 +284,10 @@ impl HostRuntime {
         self.emit_to = Some(sink);
     }
 
+    pub fn set_wake_sender(&mut self, tx: Sender<Result<HostCommand, String>>) {
+        self.wake_tx = Some(tx);
+    }
+
     pub fn core_dir_path(&self) -> &Path {
         self.core_dir.path()
     }
@@ -284,7 +303,9 @@ impl HostRuntime {
 
     pub fn connect_external_capabilities(&mut self) {
         if self.config.capabilities.iter().any(needs_mcp_connection) {
-            self.hands.reload(&self.config.capabilities, false);
+            if let Ok(mut hands) = self.hands.lock() {
+                hands.reload(&self.config.capabilities, false);
+            }
             self.emit_state(None);
         }
     }
@@ -297,6 +318,11 @@ impl HostRuntime {
         self.process_pending_turn();
         self.recall.warm(&self.eja);
         loop {
+            if self.drain_aja_completions() {
+                self.clear_retry();
+                self.process_pending_turn();
+                continue;
+            }
             let delay = self.next_timer_delay()?;
             if delay.is_some_and(|delay| delay.is_zero()) {
                 self.tick_timers()?;
@@ -344,7 +370,19 @@ impl HostRuntime {
                 Ok(HostCommand::Cancel) => self.cancel.store(false, Ordering::Relaxed),
                 Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
                 Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
-                Ok(HostCommand::Shutdown) => return Ok(()),
+                Ok(HostCommand::CancelAja { id }) => {
+                    self.ajas.cancel(id);
+                }
+                Ok(HostCommand::AjaFinished) => {
+                    if self.drain_aja_completions() {
+                        self.clear_retry();
+                        self.process_pending_turn();
+                    }
+                }
+                Ok(HostCommand::Shutdown) => {
+                    self.ajas.cancel_all();
+                    return Ok(());
+                }
                 Ok(HostCommand::SyncClient { client_id }) => {
                     self.emit_state_to(client_id, None);
                 }
@@ -368,6 +406,12 @@ impl HostRuntime {
                 Ok(HostCommand::Cancel) => {}
                 Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
                 Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
+                Ok(HostCommand::CancelAja { id }) => {
+                    self.ajas.cancel(id);
+                }
+                Ok(HostCommand::AjaFinished) => {
+                    let _ = self.drain_aja_completions();
+                }
                 Ok(HostCommand::SyncClient { client_id }) => {
                     self.emit_state_to(client_id, None);
                 }
@@ -390,6 +434,129 @@ impl HostRuntime {
                 Err(err) => self.emit_error(err.to_string()),
             }
         }
+        let _ = self.drain_aja_completions();
+    }
+
+    fn drain_aja_completions(&mut self) -> bool {
+        let completions = self.ajas.drain_completions();
+        if completions.is_empty() {
+            return false;
+        }
+        let mut recorded = false;
+        for item in completions {
+            let tag = match item.status.as_str() {
+                "completed" => "完成",
+                "cancelled" => "已取消",
+                _ => "失败",
+            };
+            let notice = format!("[aja #{} {tag}] {}\n{}", item.id, item.title, item.summary);
+            match state::record_aja_completion(&self.eja, &notice) {
+                Ok(_) => recorded = true,
+                Err(err) => self.emit_error(format!("记录后台任务结果失败: {err}")),
+            }
+        }
+        if recorded {
+            self.emit_state(None);
+        }
+        recorded
+    }
+
+    fn dispatch_aja(&mut self, args: &Value) -> eja_core::Result<ToolOutput> {
+        let title = args["title"].as_str().unwrap_or("").trim();
+        let goal = args["goal"].as_str().unwrap_or("").trim();
+        if title.is_empty() || goal.is_empty() {
+            return Err(eja_core::Error::Invalid(
+                "dispatch 需要非空的 title 和 goal".into(),
+            ));
+        }
+        let Some((provider, model)) = self.config.resolve_judge() else {
+            return Err(eja_core::Error::Invalid("尚未配置可用的 LLM 模型".into()));
+        };
+        let (provider, model) = (provider.clone(), model.to_string());
+        let worker_tools = self
+            .hands
+            .lock()
+            .map(|hands| hands.worker_tools())
+            .unwrap_or_default();
+        let tool_map: HashMap<String, String> = worker_tools
+            .iter()
+            .map(|spec| (spec.name.clone(), spec.capability.clone()))
+            .collect();
+        let hands = Arc::clone(&self.hands);
+        let sandbox = self.sandbox.with_cancel(Arc::new(AtomicBool::new(false)));
+        let data_dir = self.data_dir.clone();
+        let emit_for_runner = Arc::clone(&self.emit);
+        let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
+            let capability = tool_map
+                .get(name)
+                .map(String::as_str)
+                .unwrap_or(name);
+            let local = hands
+                .lock()
+                .ok()
+                .and_then(|h| h.resolve_local(capability));
+            if let Some(resolved) = local {
+                return match resolved {
+                    Ok(local_cap) => {
+                        let scoped = sandbox.with_cancel(Arc::clone(cancel));
+                        execute_local_capability(local_cap, &scoped, &data_dir, tag, input)
+                    }
+                    Err(err) => Outcome::Failed(err).into(),
+                };
+            }
+            let (owner, execution) = match hands.lock() {
+                Ok(mut h) => h.call_capability(capability, tag, input),
+                Err(_) => (None, Outcome::Failed("能力池锁异常".into()).into()),
+            };
+            if matches!(execution.outcome, Outcome::Observed(_)) {
+                if let Some(cap_id) = owner.filter(|id| id != "shell") {
+                    (emit_for_runner)(json!({
+                        "event": "capability_changed",
+                        "id": cap_id,
+                        "capability": capability,
+                    }));
+                }
+            }
+            execution
+        });
+        let wake_tx = self.wake_tx.clone();
+        let notify_done: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(tx) = &wake_tx {
+                let _ = tx.send(Ok(HostCommand::AjaFinished));
+            }
+        });
+        let local_now = self
+            .eja
+            .now()
+            .ok()
+            .map(|ts| format_local_unix(ts.as_unix()))
+            .unwrap_or_default();
+        let system_preamble = format!(
+            "数据目录：{}\n本地时区：{}（当前本地时间：{}）",
+            self.data_dir.path().display(),
+            self.local_tz,
+            local_now
+        );
+        let summary = self.ajas.spawn(AjaSpawnRequest {
+            title: title.to_string(),
+            goal: goal.to_string(),
+            context: args["context"].as_str().map(String::from),
+            max_steps: args["max_steps"].as_u64().map(|n| n as u32),
+            provider,
+            model,
+            system_preamble,
+            tools: worker_tools,
+            brain: Arc::clone(&self.brain),
+            tool_runner,
+            emit: Arc::clone(&self.emit),
+            notify_done,
+        });
+        Ok(ToolOutput::Value(json!({
+            "status": "dispatched",
+            "aja_id": summary.id,
+            "title": summary.title,
+            "max_steps": summary.max_steps
+        })))
     }
 
     fn next_wake_delay(&self) -> Result<Option<Duration>, String> {
@@ -483,10 +650,15 @@ impl HostRuntime {
             data_dir: self.data_dir.path().display().to_string(),
             configured: self.config.is_configured(),
             config: self.config.redacted_for_ui(),
-            capability_statuses: self.hands.capability_statuses(),
+            capability_statuses: self
+                .hands
+                .lock()
+                .map(|hands| hands.capability_statuses())
+                .unwrap_or_default(),
             stream: build_stream(&entries, &proactive_replies),
             concerns,
             wakes: watch::pending_wakes(&self.eja).unwrap_or_default(),
+            ajas: self.ajas.summaries(),
         }
     }
 
@@ -607,8 +779,18 @@ impl HostRuntime {
         self.refresh_capabilities(false);
         self.next_capability_call += 1;
         let tag = format!("cap-{}", self.next_capability_call);
-        let (_owner, execution) = self.hands.call_capability(&capability, &tag, &input);
-        if self.hands.disconnect_dead() {
+        let ((_owner, execution), dead) = match self.hands.lock() {
+            Ok(mut hands) => {
+                let res = hands.call_capability(&capability, &tag, &input);
+                let dead = hands.disconnect_dead();
+                (res, dead)
+            }
+            Err(_) => (
+                (None, Outcome::Failed("能力池锁异常".into()).into()),
+                false,
+            ),
+        };
+        if dead {
             self.emit_state(None);
         }
         match execution.outcome {
@@ -656,7 +838,9 @@ impl HostRuntime {
         if let Some(prev) = self.oauth_cancels.remove(&id) {
             prev.store(true, Ordering::Relaxed);
         }
-        self.hands.set_oauth_code(&id, None);
+        if let Ok(mut hands) = self.hands.lock() {
+            hands.set_oauth_code(&id, None);
+        }
         let cancel = spawn_oauth_flow(id.clone(), url, headers, self.oauth_tx.clone());
         self.oauth_cancels.insert(id, cancel);
     }
@@ -671,7 +855,9 @@ impl HostRuntime {
                         .get(&id)
                         .is_some_and(|current| Arc::ptr_eq(current, &flow))
                     {
-                        self.hands.set_oauth_code(&id, Some(code));
+                        if let Ok(mut hands) = self.hands.lock() {
+                            hands.set_oauth_code(&id, Some(code));
+                        }
                         changed = true;
                     }
                 }
@@ -684,13 +870,18 @@ impl HostRuntime {
                         continue;
                     }
                     self.oauth_cancels.remove(&id);
-                    self.hands.set_oauth_code(&id, None);
+                    if let Ok(mut hands) = self.hands.lock() {
+                        hands.set_oauth_code(&id, None);
+                    }
                     match result {
                         Ok(token) => {
-                            if let Err(err) =
-                                self.hands
-                                    .save_oauth_token(&id, token, &self.config.capabilities)
-                            {
+                            let save_res = match self.hands.lock() {
+                                Ok(mut hands) => {
+                                    hands.save_oauth_token(&id, token, &self.config.capabilities)
+                                }
+                                Err(_) => Err("能力池锁异常".into()),
+                            };
+                            if let Err(err) = save_res {
                                 self.emit_error(format!("保存 OAuth 凭证失败: {err}"));
                             }
                         }
@@ -783,7 +974,12 @@ impl HostRuntime {
             Err(err) => return self.emit_error(err),
         };
         if !force && self.capabilities_bytes == bytes {
-            if self.hands.disconnect_dead() {
+            let dead = self
+                .hands
+                .lock()
+                .map(|mut hands| hands.disconnect_dead())
+                .unwrap_or(false);
+            if dead {
                 self.emit_state(None);
             }
             return;
@@ -802,7 +998,9 @@ impl HostRuntime {
                     }
                     keep
                 });
-                self.hands.reload(&capabilities, force);
+                if let Ok(mut hands) = self.hands.lock() {
+                    hands.reload(&capabilities, force);
+                }
                 self.config.capabilities = capabilities;
             }
             Ok(_) => {}
@@ -872,6 +1070,7 @@ impl HostRuntime {
             本地时区：{}{local_now}\n\n\
             前置消息是主体日志。历史工具记录有 details_omitted 时，用 read 按该条记录的 id 读取参数或回执原文。旧日志滑出窗口后折叠为活跃挂念与未决未知；更早的细节可用 search 查找。跨回合约定、长期偏好与待办须通过 keep 保持。\n\
             最后一条用户消息、定时提醒或检查命中触发本回合。不调工具时的文本回复会发送给人；定时或守望检查未满足触发条件时回复留空以保持沉默，不要播报“仍为空/未就绪”。\n\
+            【对话与工作分离】你负责与人即时对话、维护挂念与编排决策。凡是耗时较长或多步骤的工作（改/写代码、编译构建、运行 apply.sh、多源行情/网页抓取、批量处理等），不要在当前回合串行卡住，请立即调用 dispatch 派发给后台执行体（aja）并行处理，并立刻向人回复当前进度；aja 会在独立上下文中完成并自动把结论回传给你（[aja #id 完成]）。用 aja_status 查看后台任务，用 aja_cancel 中止。\n\
             工具回执记录工具返回的内容。区分实测、失败、未知与推断；未经工具回执证实的外部动作不得声称已执行。若要宣告检查通过，请引用对应规则的命中记录。",
             self.local_tz
         );
@@ -888,7 +1087,11 @@ impl HostRuntime {
             self.set_status("thinking", "思考中…");
             self.refresh_capabilities(false);
             self.poll_oauth_events();
-            let tools = self.hands.tools(search_turn.is_some());
+            let tools = self
+                .hands
+                .lock()
+                .map(|hands| hands.tools(search_turn.is_some()))
+                .unwrap_or_default();
             let emit = &self.emit;
             let reply = match self.brain.complete_streaming(
                 &provider,
@@ -1096,12 +1299,35 @@ impl HostRuntime {
                 }
                 None => Err(eja_core::Error::Invalid("read 需要整数 fact".into())),
             },
+            "dispatch" => self.dispatch_aja(&call.args),
+            "aja_status" => {
+                if let Some(id) = call.args["aja_id"].as_u64() {
+                    Ok(ToolOutput::Value(match self.ajas.get(id) {
+                        Some(item) => json!({ "aja": item }),
+                        None => json!({ "error": format!("未找到 aja #{id}") }),
+                    }))
+                } else {
+                    Ok(ToolOutput::Value(json!({ "ajas": self.ajas.summaries() })))
+                }
+            }
+            "aja_cancel" => match call.args["aja_id"].as_u64() {
+                Some(id) => {
+                    let ok = self.ajas.cancel(id);
+                    Ok(ToolOutput::Value(json!({ "aja_id": id, "cancelled": ok })))
+                }
+                None => Err(eja_core::Error::Invalid("aja_cancel 需要整数 aja_id".into())),
+            },
             other => {
                 let spec = tools
                     .iter()
                     .find(|tool| tool.target != ToolTarget::Kernel && tool.name == other)
                     .ok_or_else(|| eja_core::Error::Invalid(format!("未知工具: {other}")))?;
-                if !self.hands.is_current(spec) {
+                let is_current = self
+                    .hands
+                    .lock()
+                    .map(|hands| hands.is_current(spec))
+                    .unwrap_or(false);
+                if !is_current {
                     return Err(eja_core::Error::Invalid(
                         "能力已关闭或变更，请按当前工具列表重试".into(),
                     ));
@@ -1109,10 +1335,17 @@ impl HostRuntime {
                 let acted =
                     self.eja
                         .act(self.eja.revision()?, &spec.capability, call.args.clone())?;
-                let owner = self.hands.capability_owner(&spec.capability);
-                let execution = self.hands.execute(&acted, &self.eja);
+                let (owner, execution, dead) = match self.hands.lock() {
+                    Ok(mut hands) => {
+                        let owner = hands.capability_owner(&spec.capability);
+                        let exec = hands.execute(&acted, &self.eja);
+                        let dead = hands.disconnect_dead();
+                        (owner, exec, dead)
+                    }
+                    Err(_) => (None, Outcome::Failed("能力池锁异常".into()).into(), false),
+                };
                 let receipt = self.eja.finish(acted.id, execution.outcome)?;
-                if self.hands.disconnect_dead() {
+                if dead {
                     self.emit_state(None);
                 }
                 let Fact::Returned { outcome, .. } = receipt.fact else {
@@ -1645,7 +1878,7 @@ for line in sys.stdin:
             input: json!({ "msg": "free" }),
         };
         assert_eq!(
-            rt.hands.execute(&exec_call, &rt.eja).outcome,
+            rt.hands.lock().unwrap().execute(&exec_call, &rt.eja).outcome,
             Outcome::Observed("exec:free".into())
         );
 

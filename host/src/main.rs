@@ -1,3 +1,4 @@
+mod aja;
 mod config;
 mod daemon;
 mod hands;
@@ -93,6 +94,7 @@ fn main() {
         };
         runtime.set_targeted_sink(hub.targeted_sink());
         let (tx, rx) = mpsc::channel();
+        runtime.set_wake_sender(tx.clone());
         let cancel = runtime.cancel_handle();
         let sock_path = runtime.core_dir_path().join("host.sock");
         let _sock_guard = match hub.serve(&sock_path, tx, cancel) {
@@ -118,6 +120,7 @@ fn main() {
         }
     };
     let (tx, rx) = mpsc::channel();
+    runtime.set_wake_sender(tx.clone());
     let cancel = runtime.cancel_handle();
     thread::spawn(move || read_commands(io::stdin().lock(), tx, cancel));
     if let Err(err) = runtime.run(rx) {

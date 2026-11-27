@@ -1,5 +1,5 @@
 use crate::config::CapabilityConfig;
-use crate::mcp::{CapabilityPool, CapabilityStatus};
+use crate::mcp::{CapabilityPool, CapabilityStatus, LocalCapability};
 use crate::oauth::OAuthToken;
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::watch::{self, WakeAlarm, WakeGuard};
@@ -27,6 +27,9 @@ pub fn activity_label(tool_name: &str) -> &str {
         "keep" | "release" => "更新挂念",
         "wake" => "预约唤醒",
         "promote_tool" => "校验并注册工具",
+        "dispatch" => "派发后台任务",
+        "aja_status" => "查看后台任务",
+        "aja_cancel" => "中止后台任务",
         other => other,
     }
 }
@@ -91,6 +94,10 @@ impl Hands {
 
     pub fn capability_owner(&self, capability: &str) -> Option<String> {
         self.capabilities.owner_id(capability)
+    }
+
+    pub fn resolve_local(&self, capability: &str) -> Option<Result<LocalCapability, String>> {
+        self.capabilities.resolve_local(capability, &self.data_dir)
     }
 
     pub fn call_capability(
@@ -190,6 +197,44 @@ impl Hands {
                 }),
                 ToolTarget::Host,
             ),
+            builtin_spec(
+                "dispatch",
+                "派发一个独立的后台执行体（aja）并行处理耗时或多步骤工作（如修改代码、编译构建、运行 apply.sh、多源数据抓取与分析）。立即返回 aja_id，绝不阻塞当前对话；任务完成后会自动回传结果。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "简短任务标题（10-20字）" },
+                        "goal": { "type": "string", "description": "清晰、可独立执行的任务目标与验收要求" },
+                        "context": { "type": "string", "description": "可选：必要的背景信息、文件路径或用户偏好" },
+                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 48, "default": 24 }
+                    },
+                    "required": ["title", "goal"]
+                }),
+                ToolTarget::Kernel,
+            ),
+            builtin_spec(
+                "aja_status",
+                "查看当前运行中及近期后台任务（aja）的状态、进度与摘要。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "aja_id": { "type": "integer", "description": "可选：指定查看单个 aja_id" }
+                    }
+                }),
+                ToolTarget::Kernel,
+            ),
+            builtin_spec(
+                "aja_cancel",
+                "中止指定运行中的后台任务（aja）。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "aja_id": { "type": "integer", "description": "要中止的 aja_id" }
+                    },
+                    "required": ["aja_id"]
+                }),
+                ToolTarget::Kernel,
+            ),
         ];
 
         if receipt_answer {
@@ -210,6 +255,27 @@ impl Hands {
         }
         let mut used: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
 
+        for (tool, generation) in self.capabilities.tools() {
+            let name = safe_tool_name(&tool.capability, &mut used);
+            let description = if tool.description.is_empty() {
+                format!("能力工具 {}", tool.capability)
+            } else {
+                tool.description.clone()
+            };
+            specs.push(ToolSpec {
+                capability: tool.capability.clone(),
+                name,
+                description,
+                schema: tool.input_schema.clone(),
+                target: ToolTarget::Capability(generation),
+            });
+        }
+        specs
+    }
+
+    pub fn worker_tools(&self) -> Vec<ToolSpec> {
+        let mut used = HashSet::new();
+        let mut specs = Vec::new();
         for (tool, generation) in self.capabilities.tools() {
             let name = safe_tool_name(&tool.capability, &mut used);
             let description = if tool.description.is_empty() {

@@ -1443,3 +1443,73 @@ for line in sys.stdin:
         );
     }
 }
+pub enum LocalCapability {
+    BuiltinShell,
+    Exec {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+}
+
+impl CapabilityPool {
+    pub fn resolve_local(
+        &self,
+        capability: &str,
+        data_dir: &TrustedDir,
+    ) -> Option<Result<LocalCapability, String>> {
+        let (config, connection) = self.entries.iter().find_map(|entry| {
+            let active = entry.connection.as_ref().ok()?.as_ref()?;
+            active
+                .tools
+                .iter()
+                .any(|tool| tool.capability == capability)
+                .then_some((&entry.config, &active.connection))
+        })?;
+        match connection {
+            ActiveConnection::Builtin => Some(Ok(LocalCapability::BuiltinShell)),
+            ActiveConnection::Exec { command, args, env } => {
+                match capability_env(config, env, data_dir) {
+                    Ok(exec_env) => Some(Ok(LocalCapability::Exec {
+                        command: command.clone(),
+                        args: args.clone(),
+                        env: exec_env,
+                    })),
+                    Err(err) => Some(Err(err)),
+                }
+            }
+            ActiveConnection::Stdio(_) | ActiveConnection::Http(_) => None,
+        }
+    }
+}
+
+pub fn execute_local_capability(
+    local: LocalCapability,
+    sandbox: &Sandbox,
+    data_dir: &TrustedDir,
+    output_tag: &str,
+    input: &Value,
+) -> ToolExecution {
+    match local {
+        LocalCapability::BuiltinShell => execute_shell(sandbox, data_dir, output_tag, input).into(),
+        LocalCapability::Exec { command, args, env } => {
+            let payload = if input.is_object() {
+                input.clone()
+            } else {
+                json!({})
+            };
+            let stdin_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            run_process(
+                sandbox,
+                &command,
+                &args,
+                &env,
+                ProcessInput::Exec(&stdin_bytes),
+                data_dir.path(),
+                TOOL_TIMEOUT,
+                data_dir,
+                output_tag,
+            )
+        }
+    }
+}

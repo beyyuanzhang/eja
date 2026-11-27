@@ -355,6 +355,16 @@ impl Sandbox {
         &self.cancel
     }
 
+    pub fn with_cancel(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            profile: self.profile.clone(),
+            #[cfg(target_os = "macos")]
+            params: self.params.clone(),
+            cancel,
+        }
+    }
+
     pub fn command<I, S>(&self, program: impl AsRef<OsStr>, args: I) -> Command
     where
         I: IntoIterator<Item = S>,

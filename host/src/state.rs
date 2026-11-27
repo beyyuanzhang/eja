@@ -60,7 +60,11 @@ fn is_trigger_entry(
         Fact::Noticed {
             source: Source::World,
             ..
-        } if check_evidence::read_hit(entry.id, get_meta)?.is_some() => Some(Source::World),
+        } if check_evidence::read_hit(entry.id, get_meta)?.is_some()
+            || get_meta(&format!("aja.done.{}", entry.id))?.is_some() =>
+        {
+            Some(Source::World)
+        }
         _ => None,
     })
 }
@@ -85,6 +89,14 @@ pub fn entries_for_turn(eja: &eja, after: Id, through: Id, trigger: Id) -> Resul
         }
     }
     Ok(entries)
+}
+
+pub fn record_aja_completion(eja: &eja, text: &str) -> Result<Id> {
+    eja.transaction(|tx| {
+        let id = tx.notice(Source::World, text)?;
+        tx.set_meta(&format!("aja.done.{id}"), "1")?;
+        Ok(id)
+    })
 }
 
 pub fn bootstrap(
