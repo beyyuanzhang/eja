@@ -6,9 +6,10 @@
 
 ```sh
 eja-host --data-dir "<data_dir>"
+eja-host --daemon --data-dir "<data_dir>"
 ```
 
-默认数据目录为 `~/Library/Application Support/eja/`。
+默认数据目录为 `~/Library/Application Support/eja/`。启用 `--daemon` 时，宿主常驻后台并在内核目录监听 `0600` 权限的 Unix Domain Socket（`host.sock`），允许多个前端进程（macOS App、CLI 等）同时接入与断开而不中断宿主、守望或后台任务。
 
 ## 数据目录边界
 
@@ -47,10 +48,12 @@ eja-host --data-dir "<data_dir>"
 - 调用能力 `{"cmd":"call_capability","id":"请求标识","capability":"cap.example","input":{...}}`。前端与模型共用宿主同一能力门禁与执行器；不写入主体事实日志，能力关闭时返回失败。
 - 加载更早历史 `{"cmd":"history","before":120,"limit":80}`。返回 ID 小于 `before` 的至多 `limit` 条流条目，`limit` 默认 80、上限 200。
 - 取消定时唤醒 `{"cmd":"dismiss_wake","id":"w-1"}`。宿主删除该唤醒并记录一条 `world` 通知，不触发回合，随后推送状态快照。
+- 中止后台任务 `{"cmd":"cancel_aja","id":1}`。中止指定运行中的后台执行体 `aja`。
+- 关闭守护进程 `{"cmd":"shutdown"}`。优雅取消活跃后台任务并退出守护进程。
 
 ## 输出事件（Host -> Frontend，每行一条 JSON）
 
-- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.6","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...]}`
+- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.6","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...],"ajas":[...]}`
   `config.providers[].api_key` 始终为空字符串，`has_api_key` 表示是否已保存密钥。工具事件可附带 `outcome_status`、原始回执 ID `receipt_id` 与 `truncated`，这些字段由事实日志生成。`wakes[]` 可附带 `guard`，其中 `checker` 为规则名，`remaining` 为剩余检查次数。
 - 历史分页 `{"event":"history","items":[...],"more":true}`。`items` 与 `stream` 条目格式相同，`more` 表示是否还有更早的日志。
 - 回合内活动 `{"event":"activity","status_detail":"执行 Shell"}`。回合开始和结束仍发送状态快照。
@@ -60,5 +63,6 @@ eja-host --data-dir "<data_dir>"
 - 模型列表 `{"event":"provider_models","id":"请求标识","models":["..."]}`。请求失败时返回 `error` 字段。
 - 能力调用结果 `{"event":"capability_result","id":"请求标识","capability":"cap.example","ok":true,"output":"..."}`。失败时 `ok` 为 `false` 并返回 `error` 字段。
 - 能力变更通知 `{"event":"capability_changed","id":"example","capability":"cap.example"}`。非 `shell` 能力在模型回合成功执行后广播，供任意前端按需刷新（前端主动发起的 `call_capability` 仅返回 `capability_result`，避免只读查询触发刷新回环）。
+- 后台任务状态更新 `{"event":"aja_update","aja":{"id":1,"title":"...","goal":"...","status":"running","detail":"执行 Shell (2/24)","step":2,"max_steps":24,"started_at":...}}`。后台执行体 `aja` 进度变更或结束时实时广播。
 - 系统通知 `{"event":"notify","title":"eja","body":"..."}`
 - 错误提示 `{"event":"error","message":"..."}`

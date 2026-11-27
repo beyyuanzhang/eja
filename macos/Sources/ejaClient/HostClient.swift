@@ -257,6 +257,26 @@ public struct WakeDTO: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct AjaSummaryDTO: Identifiable, Decodable, Equatable, Sendable {
+    public var id: UInt64
+    public var title: String
+    public var goal: String
+    public var status: String
+    public var detail: String
+    public var step: UInt32
+    public var maxSteps: UInt32
+    public var startedAt: Int64
+    public var finishedAt: Int64?
+    public var summary: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, goal, status, detail, step, summary
+        case maxSteps = "max_steps"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+    }
+}
+
 public struct ProviderTestResult: Equatable, Sendable {
     public var ok: Bool
     public var message: String
@@ -272,15 +292,20 @@ private struct StateEventDTO: Decodable {
     let stream: [StreamItemDTO]
     let concerns: [ConcernDTO]?
     let wakes: [WakeDTO]?
+    let ajas: [AjaSummaryDTO]?
     let saveId: String?
 
     enum CodingKeys: String, CodingKey {
-        case status, config, stream, configured, concerns, wakes
+        case status, config, stream, configured, concerns, wakes, ajas
         case statusDetail = "status_detail"
         case dataDir = "data_dir"
         case capabilityStatuses = "capability_statuses"
         case saveId = "save_id"
     }
+}
+
+private struct AjaUpdateEventDTO: Decodable {
+    let aja: AjaSummaryDTO
 }
 
 private struct HistoryEventDTO: Decodable {
@@ -306,6 +331,7 @@ public final class HostClient: ObservableObject {
     @Published public private(set) var stream: [StreamItemDTO] = []
     @Published public private(set) var concerns: [ConcernDTO] = []
     @Published public private(set) var wakes: [WakeDTO] = []
+    @Published public private(set) var ajas: [AjaSummaryDTO] = []
     @Published public private(set) var historyExhausted = false
     @Published public var providerTestResults: [String: ProviderTestResult] = [:]
     @Published public var errorBanner: String?
@@ -375,6 +401,10 @@ public final class HostClient: ObservableObject {
 
     public func dismissWake(id: String) {
         sendCommand(["cmd": "dismiss_wake", "id": id])
+    }
+
+    public func cancelAja(id: UInt64) {
+        sendCommand(["cmd": "cancel_aja", "id": id])
     }
 
     public func saveConfig(
@@ -744,6 +774,7 @@ public final class HostClient: ObservableObject {
             stream = Array(merged.suffix(Self.maxStreamItems))
             concerns = state.concerns ?? []
             wakes = state.wakes ?? []
+            ajas = state.ajas ?? []
             isReady = true
             if let id = state.saveId {
                 configSaves.removeValue(forKey: id)?(config)
@@ -758,6 +789,14 @@ public final class HostClient: ObservableObject {
                 statusDetail = detail
             }
             streamingText = ""
+        case "aja_update":
+            if let update = try? decoder.decode(AjaUpdateEventDTO.self, from: data) {
+                if let idx = ajas.firstIndex(where: { $0.id == update.aja.id }) {
+                    ajas[idx] = update.aja
+                } else {
+                    ajas.insert(update.aja, at: 0)
+                }
+            }
         case "delta":
             if let chunk = json["text"] as? String, !chunk.isEmpty {
                 streamingText.append(chunk)

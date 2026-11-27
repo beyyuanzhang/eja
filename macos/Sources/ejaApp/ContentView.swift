@@ -111,6 +111,10 @@ struct ContentView: View {
                         agenda
                     }
 
+                    if !runningAjas.isEmpty {
+                        runningAjasBar
+                    }
+
                     composer
                 }
                 .frame(maxWidth: .infinity)
@@ -363,6 +367,34 @@ struct ContentView: View {
                         }
                         .buttonStyle(ejaIconButtonStyle())
                     }
+                }
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(ejaTheme.inkSecondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+    }
+
+    private var runningAjas: [AjaSummaryDTO] {
+        client.ajas.filter { $0.status == "running" }
+    }
+
+    private var runningAjasBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(runningAjas) { aja in
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(verbatim: "\(aja.title) · \(aja.detail)")
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button { client.cancelAja(id: aja.id) } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(ejaIconButtonStyle())
+                    .help("中止后台任务 #\(aja.id)")
                 }
             }
         }
