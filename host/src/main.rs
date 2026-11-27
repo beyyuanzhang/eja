@@ -1,4 +1,5 @@
 mod config;
+mod daemon;
 mod hands;
 mod http;
 mod llm;
@@ -9,6 +10,7 @@ mod sandbox;
 mod state;
 mod tool;
 
+use daemon::DaemonHub;
 use runtime::{EventSink, HostCommand, HostRuntime, OpenError};
 use serde_json::{json, Value};
 use std::env;
@@ -47,16 +49,25 @@ fn default_data_dir() -> PathBuf {
         .join("eja")
 }
 
-fn parse_data_dir() -> PathBuf {
+struct CliArgs {
+    data_dir: PathBuf,
+    daemon: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut data_dir = default_data_dir();
+    let mut daemon = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
             if let Some(val) = args.next() {
-                return PathBuf::from(val);
+                data_dir = PathBuf::from(val);
             }
+        } else if arg == "--daemon" {
+            daemon = true;
         }
     }
-    default_data_dir()
+    CliArgs { data_dir, daemon }
 }
 
 fn send_owner(value: &Value) {
@@ -66,9 +77,39 @@ fn send_owner(value: &Value) {
 }
 
 fn main() {
-    let emit: EventSink = Arc::new(|value| send_owner(&value));
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let cli = parse_args();
+    if cli.daemon {
+        let hub = DaemonHub::new();
+        let mut runtime = match HostRuntime::open(cli.data_dir, hub.event_sink()) {
+            Ok(rt) => rt,
+            Err(OpenError::AlreadyRunning) => std::process::exit(0),
+            Err(OpenError::Failed(err)) => {
+                eprintln!("eja-host daemon 初始化失败: {err}");
+                std::process::exit(1);
+            }
+        };
+        runtime.set_targeted_sink(hub.targeted_sink());
+        let (tx, rx) = mpsc::channel();
+        let cancel = runtime.cancel_handle();
+        let sock_path = runtime.core_dir_path().join("host.sock");
+        let _sock_guard = match hub.serve(&sock_path, tx, cancel) {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("eja-host daemon socket 失败: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = runtime.run(rx) {
+            runtime.emit_error(err);
+        }
+        return;
+    }
 
-    let mut runtime = match HostRuntime::open(parse_data_dir(), emit) {
+    let emit: EventSink = Arc::new(|value| send_owner(&value));
+    let mut runtime = match HostRuntime::open(cli.data_dir, emit) {
         Ok(rt) => rt,
         Err(OpenError::AlreadyRunning) => std::process::exit(0),
         Err(OpenError::Failed(err)) => {

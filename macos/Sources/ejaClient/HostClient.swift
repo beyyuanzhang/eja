@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import UserNotifications
 
@@ -309,28 +310,47 @@ public final class HostClient: ObservableObject {
     @Published public var providerTestResults: [String: ProviderTestResult] = [:]
     @Published public var errorBanner: String?
     public let capabilityChanged = PassthroughSubject<CapabilityChangeEvent, Never>()
+    public private(set) var isDaemonMode = false
 
     private var process: Process?
     private var stdinHandle: FileHandle?
+    private var socketReadHandle: FileHandle?
+    private var connectionToken: UInt64 = 0
+    private var manuallyShutdown = false
+    private var resolvedHostURL: URL?
+    private var resolvedDataDirURL: URL?
+    private var shouldUseDaemon = false
     private let decoder = JSONDecoder()
     private var configSaves: [String: (HostConfigDTO) -> Void] = [:]
     private var modelLists: [String: ([String]?) -> Void] = [:]
     private var capabilityCalls: [String: (CapabilityCallResult) -> Void] = [:]
 
-    public init(hostExecutableURL: URL? = nil, dataDir: URL? = nil) {
+    public init(hostExecutableURL: URL? = nil, dataDir: URL? = nil, useDaemon: Bool? = nil) {
         if Bundle.main.bundleURL.pathExtension == "app" {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         let resolvedHost = hostExecutableURL ?? Self.resolveHostExecutable()
         let resolvedDataDir = dataDir ?? ProcessInfo.processInfo.environment["eja_DATA_DIR"]
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        self.resolvedHostURL = resolvedHost
+        self.resolvedDataDirURL = resolvedDataDir
+        self.shouldUseDaemon = useDaemon
+            ?? (Bundle.main.bundleURL.pathExtension == "app"
+                || ProcessInfo.processInfo.environment["eja_DAEMON"] == "1")
         startHost(executableURL: resolvedHost, dataDir: resolvedDataDir)
     }
 
-    public func shutdown(wait: Bool = true) {
+    public func shutdown(wait: Bool = true, stopDaemon: Bool = false) {
+        manuallyShutdown = true
+        if isDaemonMode && stopDaemon {
+            _ = sendCommand(["cmd": "shutdown"])
+        }
+        connectionToken &+= 1
         try? stdinHandle?.close()
         stdinHandle = nil
-        if wait { process?.waitUntilExit() }
+        try? socketReadHandle?.close()
+        socketReadHandle = nil
+        if !isDaemonMode && wait { process?.waitUntilExit() }
     }
 
     public func sendMessage(_ text: String) {
@@ -439,6 +459,25 @@ public final class HostClient: ObservableObject {
             errorBanner = "找不到 eja-host，请先运行 ./macos/scripts/build-app.sh"
             return
         }
+        let effectiveDataDir = dataDir ?? Self.defaultDataDir()
+        let socketPath = Self.kernelDir(for: effectiveDataDir)
+            .appendingPathComponent("host.sock").path
+
+        if let fd = Self.connectUnixSocket(path: socketPath) {
+            attachSocket(fd: fd)
+            return
+        }
+        if shouldUseDaemon {
+            isDaemonMode = true
+            startDaemonAndConnect(
+                executableURL: executableURL,
+                dataDir: effectiveDataDir,
+                isDefaultDataDir: dataDir == nil,
+                socketPath: socketPath
+            )
+            return
+        }
+
         let proc = Process()
         proc.executableURL = executableURL
         if let dataDir {
@@ -457,11 +496,69 @@ public final class HostClient: ObservableObject {
         }
         process = proc
         stdinHandle = inPipe.fileHandleForWriting
+        connectionToken &+= 1
+        let token = connectionToken
 
-        readEvents(from: outPipe.fileHandleForReading, process: proc)
+        readEvents(from: outPipe.fileHandleForReading, process: proc, token: token)
     }
 
-    private func readEvents(from reader: FileHandle, process: Process?) {
+    private func attachSocket(fd: Int32) {
+        isDaemonMode = true
+        let readFD = dup(fd)
+        guard readFD >= 0 else {
+            Darwin.close(fd)
+            errorBanner = "无法打开守护进程连接"
+            return
+        }
+        let writeHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let readHandle = FileHandle(fileDescriptor: readFD, closeOnDealloc: true)
+        stdinHandle = writeHandle
+        socketReadHandle = readHandle
+        errorBanner = nil
+        connectionToken &+= 1
+        let token = connectionToken
+        readEvents(from: readHandle, process: nil, token: token)
+    }
+
+    private func startDaemonAndConnect(
+        executableURL: URL,
+        dataDir: URL,
+        isDefaultDataDir: Bool,
+        socketPath: String
+    ) {
+        connectionToken &+= 1
+        let token = connectionToken
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if isDefaultDataDir && executableURL.path.hasPrefix("/Applications/eja.app/") {
+                Self.ensureLaunchAgent(executableURL: executableURL, dataDir: dataDir)
+            }
+            if Self.connectUnixSocket(path: socketPath) == nil {
+                Self.spawnDetachedDaemon(executableURL: executableURL, dataDir: dataDir)
+            }
+            let deadline = Date().addingTimeInterval(3.0)
+            var connectedFD: Int32?
+            while Date() < deadline {
+                if let fd = Self.connectUnixSocket(path: socketPath) {
+                    connectedFD = fd
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionToken == token, !self.manuallyShutdown else {
+                    if let fd = connectedFD { Darwin.close(fd) }
+                    return
+                }
+                if let fd = connectedFD {
+                    self.attachSocket(fd: fd)
+                } else {
+                    self.errorBanner = "无法连接到后台守护进程 eja-host"
+                }
+            }
+        }
+    }
+
+    private func readEvents(from reader: FileHandle, process: Process?, token: UInt64) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var buffer = Data()
             while true {
@@ -480,15 +577,19 @@ public final class HostClient: ObservableObject {
             process?.waitUntilExit()
             let exitCode = process?.terminationStatus ?? 0
             DispatchQueue.main.async { [weak self] in
-                self?.handleHostExited(process, status: exitCode)
+                self?.handleHostExited(process, status: exitCode, token: token)
             }
         }
     }
 
-    private func handleHostExited(_ exited: Process?, status exitCode: Int32) {
-        guard process === exited else { return }
+    private func handleHostExited(_ exited: Process?, status exitCode: Int32, token: UInt64) {
+        guard connectionToken == token else { return }
+        if !isDaemonMode, process !== exited { return }
         process = nil
+        try? stdinHandle?.close()
         stdinHandle = nil
+        try? socketReadHandle?.close()
+        socketReadHandle = nil
         isReady = false
         status = "idle"
         statusDetail = ""
@@ -504,8 +605,102 @@ public final class HostClient: ObservableObject {
         for called in calls.values {
             called(CapabilityCallResult(ok: false, error: "eja-host 已退出"))
         }
-        if !alreadyRunning && errorBanner == nil {
+        if isDaemonMode && !manuallyShutdown {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, !self.manuallyShutdown, self.stdinHandle == nil else { return }
+                self.startHost(executableURL: self.resolvedHostURL, dataDir: self.resolvedDataDirURL)
+            }
+            return
+        }
+        if !alreadyRunning && !manuallyShutdown && errorBanner == nil {
             errorBanner = "eja-host 已退出（退出码 \(exitCode)）"
+        }
+    }
+
+    private nonisolated static func defaultDataDir() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/eja", isDirectory: true)
+    }
+
+    private nonisolated static func kernelDir(for dataDir: URL) -> URL {
+        let standardized = dataDir.standardizedFileURL
+        let name = standardized.lastPathComponent
+        let kernelName = name.lowercased() == "eja" ? "ai.eja.kernel" : "\(name).kernel"
+        return standardized.deletingLastPathComponent()
+            .appendingPathComponent(kernelName, isDirectory: true)
+    }
+
+    private nonisolated static func connectUnixSocket(path: String) -> Int32? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= maxLen else {
+            Darwin.close(fd)
+            return nil
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (idx, byte) in bytes.enumerated() {
+                raw[idx] = UInt8(bitPattern: byte)
+            }
+        }
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let result = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, addrLen)
+            }
+        }
+        if result == 0 {
+            return fd
+        }
+        Darwin.close(fd)
+        return nil
+    }
+
+    private nonisolated static func spawnDetachedDaemon(executableURL: URL, dataDir: URL) {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = ["--daemon", "--data-dir", dataDir.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+    }
+
+    private nonisolated static func ensureLaunchAgent(executableURL: URL, dataDir: URL) {
+        let fm = FileManager.default
+        let agentsDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let plistURL = agentsDir.appendingPathComponent("ai.eja.daemon.plist")
+        let plist: [String: Any] = [
+            "Label": "ai.eja.daemon",
+            "ProgramArguments": [executableURL.path, "--daemon", "--data-dir", dataDir.path],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Background",
+        ]
+        do {
+            try fm.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: plist,
+                format: .xml,
+                options: 0
+            )
+            if (try? Data(contentsOf: plistURL)) != data {
+                try data.write(to: plistURL, options: .atomic)
+            }
+            let uid = getuid()
+            let boot = Process()
+            boot.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            boot.arguments = ["bootstrap", "gui/\(uid)", plistURL.path]
+            boot.standardOutput = FileHandle.nullDevice
+            boot.standardError = FileHandle.nullDevice
+            try? boot.run()
+            boot.waitUntilExit()
+        } catch {
+            // Fallback to detached spawn handled by caller.
         }
     }
 

@@ -1,0 +1,223 @@
+use crate::runtime::{EventSink, HostCommand, TargetedEventSink};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+pub struct SocketGuard {
+    path: PathBuf,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub struct DaemonHub {
+    clients: Mutex<HashMap<u64, Arc<Mutex<UnixStream>>>>,
+    next_id: AtomicU64,
+}
+
+impl DaemonHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            clients: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    pub fn event_sink(self: &Arc<Self>) -> EventSink {
+        let hub = Arc::clone(self);
+        Arc::new(move |value| hub.broadcast(&value))
+    }
+
+    pub fn targeted_sink(self: &Arc<Self>) -> TargetedEventSink {
+        let hub = Arc::clone(self);
+        Arc::new(move |client_id, value| hub.send_to(client_id, &value))
+    }
+
+    fn write_line(stream: &Arc<Mutex<UnixStream>>, line: &[u8]) -> bool {
+        let Ok(mut guard) = stream.lock() else {
+            return false;
+        };
+        guard.write_all(line).is_ok() && guard.flush().is_ok()
+    }
+
+    pub fn broadcast(&self, value: &Value) {
+        let mut line = value.to_string();
+        line.push('\n');
+        let bytes = line.as_bytes();
+        let snapshot: Vec<(u64, Arc<Mutex<UnixStream>>)> = {
+            let Ok(guard) = self.clients.lock() else {
+                return;
+            };
+            guard.iter().map(|(&id, s)| (id, Arc::clone(s))).collect()
+        };
+        let mut dead = Vec::new();
+        for (id, stream) in snapshot {
+            if !Self::write_line(&stream, bytes) {
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            if let Ok(mut guard) = self.clients.lock() {
+                for id in dead {
+                    guard.remove(&id);
+                }
+            }
+        }
+    }
+
+    pub fn send_to(&self, client_id: u64, value: &Value) {
+        let stream = {
+            let Ok(guard) = self.clients.lock() else {
+                return;
+            };
+            guard.get(&client_id).cloned()
+        };
+        let Some(stream) = stream else {
+            return;
+        };
+        let mut line = value.to_string();
+        line.push('\n');
+        if !Self::write_line(&stream, line.as_bytes()) {
+            if let Ok(mut guard) = self.clients.lock() {
+                guard.remove(&client_id);
+            }
+        }
+    }
+
+    fn remove_client(&self, client_id: u64) {
+        if let Ok(mut guard) = self.clients.lock() {
+            guard.remove(&client_id);
+        }
+    }
+
+    pub fn serve(
+        self: &Arc<Self>,
+        sock_path: &Path,
+        tx: Sender<Result<HostCommand, String>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<SocketGuard, String> {
+        if let Some(parent) = sock_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("创建 socket 目录失败: {err}"))?;
+        }
+        if sock_path.exists() {
+            let _ = fs::remove_file(sock_path);
+        }
+        let listener = UnixListener::bind(sock_path)
+            .map_err(|err| format!("监听守护进程 socket 失败 ({}): {err}", sock_path.display()))?;
+        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
+
+        let hub = Arc::clone(self);
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(stream) = incoming else { continue };
+                let Ok(reader_stream) = stream.try_clone() else {
+                    continue;
+                };
+                let client_id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut guard) = hub.clients.lock() {
+                    guard.insert(client_id, Arc::new(Mutex::new(stream)));
+                }
+                if tx.send(Ok(HostCommand::SyncClient { client_id })).is_err() {
+                    hub.remove_client(client_id);
+                    return;
+                }
+                let client_hub = Arc::clone(&hub);
+                let client_tx = tx.clone();
+                let client_cancel = Arc::clone(&cancel);
+                thread::spawn(move || {
+                    let reader = BufReader::new(reader_stream);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let command =
+                            serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
+                        if matches!(command, Ok(HostCommand::Cancel)) {
+                            client_cancel.store(true, Ordering::Relaxed);
+                        }
+                        if client_tx.send(command).is_err() {
+                            break;
+                        }
+                    }
+                    client_hub.remove_client(client_id);
+                });
+            }
+        });
+
+        Ok(SocketGuard {
+            path: sock_path.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::HostRuntime;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn read_json_line(reader: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line).expect("read line");
+        assert!(bytes > 0, "expected non-empty json line");
+        serde_json::from_str(&line).expect("valid json")
+    }
+
+    #[test]
+    fn daemon_serves_multiple_clients_and_survives_client_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("demo");
+        let hub = DaemonHub::new();
+        let mut runtime = HostRuntime::open(data_dir, hub.event_sink()).unwrap();
+        runtime.set_targeted_sink(hub.targeted_sink());
+        let sock_path = runtime.core_dir_path().join("host.sock");
+        let (tx, rx) = mpsc::channel();
+        let cancel = runtime.cancel_handle();
+        let guard = hub.serve(&sock_path, tx, cancel).unwrap();
+
+        let runner = thread::spawn(move || {
+            let _guard = guard;
+            runtime.run(rx).unwrap();
+        });
+
+        let c1 = UnixStream::connect(&sock_path).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut r1 = BufReader::new(c1.try_clone().unwrap());
+        let s1 = read_json_line(&mut r1);
+        assert_eq!(s1["event"], "state");
+
+        let mut c2 = UnixStream::connect(&sock_path).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut r2 = BufReader::new(c2.try_clone().unwrap());
+        let s2 = read_json_line(&mut r2);
+        assert_eq!(s2["event"], "state");
+
+        // Disconnect client 1; daemon must keep serving client 2.
+        drop(r1);
+        drop(c1);
+
+        writeln!(c2, "{{\"cmd\":\"reload_capabilities\"}}").unwrap();
+        c2.flush().unwrap();
+        let s2_next = read_json_line(&mut r2);
+        assert_eq!(s2_next["event"], "state");
+
+        // Clean shutdown via command.
+        writeln!(c2, "{{\"cmd\":\"shutdown\"}}").unwrap();
+        c2.flush().unwrap();
+        runner.join().unwrap();
+        assert!(!sock_path.exists());
+    }
+}

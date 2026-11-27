@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 mod recall;
 
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
+pub type TargetedEventSink = Arc<dyn Fn(u64, Value) + Send + Sync>;
 pub const PROTOCOL_VERSION: u32 = 3;
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RETRY_ATTEMPTS: u8 = 3;
@@ -87,6 +88,11 @@ pub enum HostCommand {
     },
     DismissWake {
         id: String,
+    },
+    Shutdown,
+    #[serde(skip)]
+    SyncClient {
+        client_id: u64,
     },
 }
 
@@ -153,6 +159,7 @@ pub struct HostRuntime {
     status: (String, String),
     brain: Arc<dyn Brain>,
     emit: EventSink,
+    emit_to: Option<TargetedEventSink>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -253,8 +260,17 @@ impl HostRuntime {
             status,
             brain,
             emit,
+            emit_to: None,
             cancel,
         })
+    }
+
+    pub fn set_targeted_sink(&mut self, sink: TargetedEventSink) {
+        self.emit_to = Some(sink);
+    }
+
+    pub fn core_dir_path(&self) -> &Path {
+        self.core_dir.path()
     }
 
     /// Flag the command reader sets as soon as `cancel` arrives, even while a turn blocks.
@@ -328,6 +344,10 @@ impl HostRuntime {
                 Ok(HostCommand::Cancel) => self.cancel.store(false, Ordering::Relaxed),
                 Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
                 Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
+                Ok(HostCommand::Shutdown) => return Ok(()),
+                Ok(HostCommand::SyncClient { client_id }) => {
+                    self.emit_state_to(client_id, None);
+                }
                 Err(err) => self.emit_error(err),
             }
         }
@@ -348,6 +368,13 @@ impl HostRuntime {
                 Ok(HostCommand::Cancel) => {}
                 Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
                 Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
+                Ok(HostCommand::SyncClient { client_id }) => {
+                    self.emit_state_to(client_id, None);
+                }
+                Ok(HostCommand::Shutdown) => {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.deferred.push_back(Ok(HostCommand::Shutdown));
+                }
                 command => self.deferred.push_back(command),
             }
         }
@@ -470,6 +497,20 @@ impl HostRuntime {
             }
             payload["event"] = Value::String("state".into());
             (self.emit)(payload);
+        }
+    }
+
+    fn emit_state_to(&self, client_id: u64, save_id: Option<String>) {
+        if let Ok(mut payload) = serde_json::to_value(self.snapshot()) {
+            if let Some(id) = save_id {
+                payload["save_id"] = Value::String(id);
+            }
+            payload["event"] = Value::String("state".into());
+            if let Some(sink) = &self.emit_to {
+                (sink)(client_id, payload);
+            } else {
+                (self.emit)(payload);
+            }
         }
     }
 
