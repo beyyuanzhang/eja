@@ -369,7 +369,10 @@ public final class HostClient: ObservableObject {
     public func shutdown(wait: Bool = true, stopDaemon: Bool = false) {
         manuallyShutdown = true
         if isDaemonMode && stopDaemon {
-            Self.bootoutLaunchAgent()
+            if let executableURL = resolvedHostURL,
+               Self.managesLaunchAgent(executableURL: executableURL, dataDir: resolvedDataDirURL ?? Self.defaultDataDir()) {
+                Self.bootoutLaunchAgent()
+            }
             _ = sendCommand(["cmd": "shutdown"])
         }
         connectionToken &+= 1
@@ -493,8 +496,10 @@ public final class HostClient: ObservableObject {
         let effectiveDataDir = dataDir ?? Self.defaultDataDir()
         let socketPath = Self.kernelDir(for: effectiveDataDir)
             .appendingPathComponent("host.sock").path
+        let managesLaunchAgent = shouldUseDaemon
+            && Self.managesLaunchAgent(executableURL: executableURL, dataDir: effectiveDataDir)
 
-        if let fd = Self.connectUnixSocket(path: socketPath) {
+        if !managesLaunchAgent, let fd = Self.connectUnixSocket(path: socketPath) {
             attachSocket(fd: fd)
             return
         }
@@ -503,7 +508,7 @@ public final class HostClient: ObservableObject {
             startDaemonAndConnect(
                 executableURL: executableURL,
                 dataDir: effectiveDataDir,
-                isDefaultDataDir: dataDir == nil,
+                managesLaunchAgent: managesLaunchAgent,
                 socketPath: socketPath
             )
             return
@@ -554,27 +559,26 @@ public final class HostClient: ObservableObject {
     private func startDaemonAndConnect(
         executableURL: URL,
         dataDir: URL,
-        isDefaultDataDir: Bool,
+        managesLaunchAgent: Bool,
         socketPath: String
     ) {
         connectionToken &+= 1
         let token = connectionToken
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if isDefaultDataDir && executableURL.path.hasPrefix("/Applications/eja.app/") {
+            if managesLaunchAgent {
                 Self.ensureLaunchAgent(executableURL: executableURL, dataDir: dataDir)
             }
-            if Self.connectUnixSocket(path: socketPath) == nil {
+            let deadline = Date().addingTimeInterval(3.0)
+            var fd = Self.connectUnixSocket(path: socketPath)
+            if fd == nil {
                 Self.spawnDetachedDaemon(executableURL: executableURL, dataDir: dataDir)
             }
-            let deadline = Date().addingTimeInterval(3.0)
-            var connectedFD: Int32?
             while Date() < deadline {
-                if let fd = Self.connectUnixSocket(path: socketPath) {
-                    connectedFD = fd
-                    break
-                }
+                if fd != nil { break }
                 Thread.sleep(forTimeInterval: 0.05)
+                fd = Self.connectUnixSocket(path: socketPath)
             }
+            let connectedFD = fd
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionToken == token, !self.manuallyShutdown else {
                     if let fd = connectedFD { Darwin.close(fd) }
@@ -653,6 +657,12 @@ public final class HostClient: ObservableObject {
             .appendingPathComponent("Library/Application Support/eja", isDirectory: true)
     }
 
+    nonisolated static func managesLaunchAgent(executableURL: URL, dataDir: URL) -> Bool {
+        executableURL.path.hasPrefix("/Applications/eja.app/")
+            && dataDir.resolvingSymlinksInPath().standardizedFileURL
+                == defaultDataDir().resolvingSymlinksInPath().standardizedFileURL
+    }
+
     private nonisolated static func kernelDir(for dataDir: URL) -> URL {
         let standardized = dataDir.standardizedFileURL
         let name = standardized.lastPathComponent
@@ -684,6 +694,11 @@ public final class HostClient: ObservableObject {
             }
         }
         if result == 0 {
+            var enabled: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0 else {
+                Darwin.close(fd)
+                return nil
+            }
             return fd
         }
         Darwin.close(fd)
@@ -728,7 +743,7 @@ public final class HostClient: ObservableObject {
             boot.arguments = ["bootstrap", "gui/\(uid)", plistURL.path]
             boot.standardOutput = FileHandle.nullDevice
             boot.standardError = FileHandle.nullDevice
-            try? boot.run()
+            try boot.run()
             boot.waitUntilExit()
         } catch {
             // Fallback to detached spawn handled by caller.
@@ -742,7 +757,7 @@ public final class HostClient: ObservableObject {
         proc.arguments = ["bootout", "gui/\(uid)/ai.eja.daemon"]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        try? proc.run()
+        guard (try? proc.run()) != nil else { return }
         proc.waitUntilExit()
     }
 

@@ -3,13 +3,29 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const CLIENT_QUEUE_CAPACITY: usize = 64;
+
+struct Client {
+    events: SyncSender<Arc<str>>,
+    stream: UnixStream,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
 
 pub struct SocketGuard {
     path: PathBuf,
@@ -22,7 +38,7 @@ impl Drop for SocketGuard {
 }
 
 pub struct DaemonHub {
-    clients: Mutex<HashMap<u64, Arc<Mutex<UnixStream>>>>,
+    clients: Mutex<HashMap<u64, Client>>,
     next_id: AtomicU64,
 }
 
@@ -44,53 +60,19 @@ impl DaemonHub {
         Arc::new(move |client_id, value| hub.send_to(client_id, &value))
     }
 
-    fn write_line(stream: &Arc<Mutex<UnixStream>>, line: &[u8]) -> bool {
-        let Ok(mut guard) = stream.lock() else {
-            return false;
-        };
-        guard.write_all(line).is_ok() && guard.flush().is_ok()
-    }
-
     pub fn broadcast(&self, value: &Value) {
-        let mut line = value.to_string();
-        line.push('\n');
-        let bytes = line.as_bytes();
-        let snapshot: Vec<(u64, Arc<Mutex<UnixStream>>)> = {
-            let Ok(guard) = self.clients.lock() else {
-                return;
-            };
-            guard.iter().map(|(&id, s)| (id, Arc::clone(s))).collect()
-        };
-        let mut dead = Vec::new();
-        for (id, stream) in snapshot {
-            if !Self::write_line(&stream, bytes) {
-                dead.push(id);
-            }
-        }
-        if !dead.is_empty() {
-            if let Ok(mut guard) = self.clients.lock() {
-                for id in dead {
-                    guard.remove(&id);
-                }
-            }
+        let line: Arc<str> = format!("{value}\n").into();
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.retain(|_, client| client.events.try_send(Arc::clone(&line)).is_ok());
         }
     }
 
     pub fn send_to(&self, client_id: u64, value: &Value) {
-        let stream = {
-            let Ok(guard) = self.clients.lock() else {
-                return;
-            };
-            guard.get(&client_id).cloned()
-        };
-        let Some(stream) = stream else {
-            return;
-        };
-        let mut line = value.to_string();
-        line.push('\n');
-        if !Self::write_line(&stream, line.as_bytes()) {
-            if let Ok(mut guard) = self.clients.lock() {
-                guard.remove(&client_id);
+        if let Ok(mut clients) = self.clients.lock() {
+            if let Some(client) = clients.get(&client_id) {
+                if client.events.try_send(format!("{value}\n").into()).is_err() {
+                    clients.remove(&client_id);
+                }
             }
         }
     }
@@ -121,17 +103,36 @@ impl DaemonHub {
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(stream) = incoming else { continue };
+                if stream
+                    .set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))
+                    .is_err()
+                {
+                    continue;
+                }
                 let Ok(reader_stream) = stream.try_clone() else {
                     continue;
                 };
+                let Ok(mut writer_stream) = stream.try_clone() else {
+                    continue;
+                };
                 let client_id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut guard) = hub.clients.lock() {
-                    guard.insert(client_id, Arc::new(Mutex::new(stream)));
+                let (events, pending) = mpsc::sync_channel::<Arc<str>>(CLIENT_QUEUE_CAPACITY);
+                if let Ok(mut clients) = hub.clients.lock() {
+                    clients.insert(client_id, Client { events, stream });
                 }
                 if tx.send(Ok(HostCommand::SyncClient { client_id })).is_err() {
                     hub.remove_client(client_id);
                     return;
                 }
+                let writer_hub = Arc::clone(&hub);
+                thread::spawn(move || {
+                    for line in pending {
+                        if writer_stream.write_all(line.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                    writer_hub.remove_client(client_id);
+                });
                 let client_hub = Arc::clone(&hub);
                 let client_tx = tx.clone();
                 let client_cancel = Arc::clone(&cancel);
@@ -166,14 +167,42 @@ impl DaemonHub {
 mod tests {
     use super::*;
     use crate::runtime::HostRuntime;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     fn read_json_line(reader: &mut BufReader<UnixStream>) -> Value {
         let mut line = String::new();
         let bytes = reader.read_line(&mut line).expect("read line");
         assert!(bytes > 0, "expected non-empty json line");
         serde_json::from_str(&line).expect("valid json")
+    }
+
+    #[test]
+    fn a_full_client_queue_does_not_block_other_clients() {
+        let hub = DaemonHub::new();
+        let (slow, _slow_peer) = UnixStream::pair().unwrap();
+        let (fast, _fast_peer) = UnixStream::pair().unwrap();
+        let (slow_events, _pending_slow) = mpsc::sync_channel(1);
+        let (fast_events, pending_fast) = mpsc::sync_channel(2);
+        hub.clients.lock().unwrap().extend([
+            (
+                1,
+                Client {
+                    events: slow_events,
+                    stream: slow,
+                },
+            ),
+            (
+                2,
+                Client {
+                    events: fast_events,
+                    stream: fast,
+                },
+            ),
+        ]);
+        hub.broadcast(&serde_json::json!({"event": "first"}));
+        hub.broadcast(&serde_json::json!({"event": "second"}));
+        assert!(!hub.clients.lock().unwrap().contains_key(&1));
+        assert!(pending_fast.recv().unwrap().contains("first"));
+        assert!(pending_fast.recv().unwrap().contains("second"));
     }
 
     #[test]

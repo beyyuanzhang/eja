@@ -487,14 +487,8 @@ impl HostRuntime {
         let data_dir = self.data_dir.clone();
         let emit_for_runner = Arc::clone(&self.emit);
         let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
-            let capability = tool_map
-                .get(name)
-                .map(String::as_str)
-                .unwrap_or(name);
-            let local = hands
-                .lock()
-                .ok()
-                .and_then(|h| h.resolve_local(capability));
+            let capability = tool_map.get(name).map(String::as_str).unwrap_or(name);
+            let local = hands.lock().ok().and_then(|h| h.resolve_local(capability));
             if let Some(resolved) = local {
                 return match resolved {
                     Ok(local_cap) => {
@@ -785,10 +779,7 @@ impl HostRuntime {
                 let dead = hands.disconnect_dead();
                 (res, dead)
             }
-            Err(_) => (
-                (None, Outcome::Failed("能力池锁异常".into()).into()),
-                false,
-            ),
+            Err(_) => ((None, Outcome::Failed("能力池锁异常".into()).into()), false),
         };
         if dead {
             self.emit_state(None);
@@ -1315,7 +1306,9 @@ impl HostRuntime {
                     let ok = self.ajas.cancel(id);
                     Ok(ToolOutput::Value(json!({ "aja_id": id, "cancelled": ok })))
                 }
-                None => Err(eja_core::Error::Invalid("aja_cancel 需要整数 aja_id".into())),
+                None => Err(eja_core::Error::Invalid(
+                    "aja_cancel 需要整数 aja_id".into(),
+                )),
             },
             other => {
                 let spec = tools
@@ -1878,7 +1871,11 @@ for line in sys.stdin:
             input: json!({ "msg": "free" }),
         };
         assert_eq!(
-            rt.hands.lock().unwrap().execute(&exec_call, &rt.eja).outcome,
+            rt.hands
+                .lock()
+                .unwrap()
+                .execute(&exec_call, &rt.eja)
+                .outcome,
             Outcome::Observed("exec:free".into())
         );
 

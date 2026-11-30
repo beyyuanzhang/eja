@@ -39,6 +39,18 @@ struct ejaClientTests {
     }
 
     @Test
+    func launchAgentIsReservedForTheInstalledAppAndDefaultDataDirectory() throws {
+        let installedHost = URL(fileURLWithPath: "/Applications/eja.app/Contents/MacOS/eja-host")
+        let defaultDataDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/eja", isDirectory: true)
+        let alternate = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: alternate) }
+        #expect(HostClient.managesLaunchAgent(executableURL: installedHost, dataDir: defaultDataDir))
+        #expect(!HostClient.managesLaunchAgent(executableURL: installedHost, dataDir: alternate))
+        #expect(!HostClient.managesLaunchAgent(executableURL: resolveHostBinary(), dataDir: defaultDataDir))
+    }
+
+    @Test
     @MainActor
     func providerConfigAndUnifiedCapabilitiesRoundtrip() async throws {
         let hostBin = resolveHostBinary()

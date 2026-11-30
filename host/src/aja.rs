@@ -286,8 +286,12 @@ fn run_worker(
             let exec = (req.tool_runner)(&call.name, &output_tag, &call.args, &cancel);
             let formatted = match exec.outcome {
                 Outcome::Observed(text) => truncate_utf8(&text, MAX_TOOL_OUTPUT_BYTES),
-                Outcome::Failed(err) => format!("[failed] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES)),
-                Outcome::Unknown(err) => format!("[unknown] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES)),
+                Outcome::Failed(err) => {
+                    format!("[failed] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES))
+                }
+                Outcome::Unknown(err) => {
+                    format!("[unknown] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES))
+                }
             };
             results.push((call.clone(), formatted));
         }
@@ -441,7 +445,11 @@ mod tests {
             }
         }
 
-        fn test_connection(&self, _provider: &ProviderConfig, _model: &str) -> Result<String, String> {
+        fn test_connection(
+            &self,
+            _provider: &ProviderConfig,
+            _model: &str,
+        ) -> Result<String, String> {
             Ok("ok".into())
         }
     }

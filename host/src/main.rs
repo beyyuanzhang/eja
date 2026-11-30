@@ -40,6 +40,8 @@ fn read_commands(
             return;
         }
     }
+    cancel.store(true, Ordering::Relaxed);
+    let _ = sender.send(Ok(HostCommand::Shutdown));
 }
 
 fn default_data_dir() -> PathBuf {
