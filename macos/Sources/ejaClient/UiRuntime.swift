@@ -2,19 +2,99 @@ import CryptoKit
 import Foundation
 
 public enum UiRuntime {
-    private static let applyScript = """
+    private static let applyScript = #"""
     #!/usr/bin/env bash
     set -euo pipefail
     UI_DIR="$(cd "$(dirname "$0")" && pwd)"
-    swift build --package-path "$UI_DIR" --product ejaUI --disable-sandbox
-    BIN="$(swift build --package-path "$UI_DIR" --product ejaUI --disable-sandbox --show-bin-path)/libejaUI.dylib"
-    STAGE="$(mktemp "$UI_DIR/.ejaUI.XXXXXX")"
-    trap 'rm -f "$STAGE"' EXIT
-    cp "$BIN" "$STAGE"
-    chmod 755 "$STAGE"
-    codesign --force --sign - "$STAGE"
-    mv "$STAGE" "$UI_DIR/libejaUI.dylib"
-    """
+    SOURCE="$UI_DIR/Sources/ejaApp"
+    HISTORY="$UI_DIR/.versions"
+    case "${1-}" in
+      --history)
+        for entry in "$HISTORY"/[0-9]*; do
+          if [ -d "$entry/ejaApp" ]; then printf '%s\n' "${entry##*/}"; fi
+        done
+        exit 0
+        ;;
+      --restore)
+        version="${2-}"
+        case "$version" in
+          ""|[!0-9]*|*[!a-zA-Z0-9_-]*) echo "无效的界面版本" >&2; exit 1 ;;
+        esac
+        if [ "$#" -ne 2 ] || [ ! -d "$HISTORY/$version/ejaApp" ]; then
+          echo "找不到指定界面版本" >&2
+          exit 1
+        fi
+        ;;
+      "") ;;
+      *) echo "用法：apply.sh [--history | --restore 版本]" >&2; exit 1 ;;
+    esac
+    WORK="$(mktemp -d "$UI_DIR/.apply.XXXXXX")"
+    swapping=0
+    cleanup() {
+      if [ "$swapping" -eq 1 ]; then
+        if [ -e "$SOURCE" ]; then mv "$SOURCE" "$WORK/rejected" || return 1; fi
+        if [ -e "$WORK/previous" ]; then mv "$WORK/previous" "$SOURCE" || return 1; fi
+      fi
+      rm -rf "$WORK"
+    }
+    LOCK_DIR="$UI_DIR/.swap.lock.d"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo "界面正在应用或恢复，请稍后重试" >&2
+      exit 1
+    fi
+    trap cleanup EXIT
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true; exit 1' HUP INT TERM
+
+    remember() {
+      local original="$1" entry version_id snapshot
+      [ -d "$original" ] || return 0
+      for entry in "$HISTORY"/[0-9]*; do
+        if [ -d "$entry/ejaApp" ] && diff -qr "$entry/ejaApp" "$original" >/dev/null; then return 0; fi
+      done
+      mkdir -p "$HISTORY"
+      snapshot="$(mktemp -d "$WORK/version.XXXXXX")"
+      cp -R "$original" "$snapshot/ejaApp"
+      version_id="$(date -u +%Y%m%dT%H%M%SZ)-${snapshot##*.}"
+      mv "$snapshot" "$HISTORY/$version_id"
+    }
+
+    PACKAGE="$UI_DIR"
+    restoring=0
+    if [ "${1-}" = "--restore" ]; then
+      restoring=1
+      PACKAGE="$WORK/package"
+      mkdir -p "$PACKAGE/Sources"
+      cp "$UI_DIR/Package.swift" "$PACKAGE/"
+      for scaffold in ejaClient ejaLauncher; do
+        if [ -d "$UI_DIR/Sources/$scaffold" ]; then
+          cp -R "$UI_DIR/Sources/$scaffold" "$PACKAGE/Sources/$scaffold"
+        fi
+      done
+      if [ -d "$UI_DIR/Tests" ]; then cp -R "$UI_DIR/Tests" "$PACKAGE/Tests"; fi
+      cp -R "$HISTORY/$version/ejaApp" "$PACKAGE/Sources/ejaApp"
+    else
+      cp -R "$SOURCE" "$WORK/build-input"
+    fi
+    swift build --package-path "$PACKAGE" --product ejaUI --disable-sandbox
+    BIN="$(swift build --package-path "$PACKAGE" --product ejaUI --disable-sandbox --show-bin-path)/libejaUI.dylib"
+    cp "$BIN" "$WORK/libejaUI.dylib"
+    chmod 755 "$WORK/libejaUI.dylib"
+    codesign --force --sign - "$WORK/libejaUI.dylib"
+    if [ "$restoring" -eq 1 ]; then
+      remember "$SOURCE"
+      if [ -e "$SOURCE" ]; then mv "$SOURCE" "$WORK/previous"; fi
+      swapping=1
+      mv "$PACKAGE/Sources/ejaApp" "$SOURCE"
+    else
+      if ! diff -qr "$WORK/build-input" "$SOURCE" >/dev/null; then
+        echo "构建期间界面源码已变化，请重新应用" >&2
+        exit 1
+      fi
+      remember "$WORK/build-input"
+    fi
+    mv "$WORK/libejaUI.dylib" "$UI_DIR/libejaUI.dylib"
+    swapping=0
+    """#
 
     public static func reloadBaselineFile(in dataDir: URL) -> URL {
         dataDir.appendingPathComponent("ui/.reload-baseline")
