@@ -12,7 +12,6 @@ use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 pub const WINDOW_MAX_BYTES: usize = 256 * 1024;
-const PRIOR_TOOL_BYTES: usize = 600;
 const TOOL_IMAGE_CONTEXT: &str = "图像来自工具调用 ";
 
 #[derive(Debug, Clone)]
@@ -287,14 +286,19 @@ pub fn expire_tool_images(messages: &mut Vec<Value>, provider: &ProviderKind) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct TurnRevision {
+    pub trigger: Id,
+    pub start_head: Id,
+}
+
 pub fn apply_tool_exchange(
     exchange: Option<Vec<Value>>,
     messages: &mut Vec<Value>,
     eja: &eja,
     anchor: &mut Id,
     before: Id,
-    trigger: Id,
-    turn_start_head: Id,
+    turn: TurnRevision,
     max_bytes: usize,
 ) -> eja_core::Result<()> {
     let (head, tail) = match exchange {
@@ -306,7 +310,7 @@ pub fn apply_tool_exchange(
         None => (eja.revision()?, Vec::new()),
     };
     let budget = max_bytes.saturating_sub(messages_bytes(&tail));
-    let mut prefix = project_window(eja, anchor, head, budget, trigger, turn_start_head)?;
+    let mut prefix = project_window(eja, anchor, head, budget, turn)?;
     prefix.extend(tail);
     *messages = prefix;
     Ok(())
@@ -320,7 +324,16 @@ pub fn project_window_through(
     max_bytes: usize,
     trigger: Id,
 ) -> eja_core::Result<Vec<Value>> {
-    project_window(eja, anchor, through, max_bytes, trigger, through)
+    project_window(
+        eja,
+        anchor,
+        through,
+        max_bytes,
+        TurnRevision {
+            trigger,
+            start_head: through,
+        },
+    )
 }
 
 fn project_window(
@@ -328,8 +341,7 @@ fn project_window(
     anchor: &mut Id,
     through: Id,
     max_bytes: usize,
-    trigger: Id,
-    turn_start_head: Id,
+    turn: TurnRevision,
 ) -> eja_core::Result<Vec<Value>> {
     if max_bytes == 0 {
         return Ok(Vec::new());
@@ -337,6 +349,7 @@ fn project_window(
     if *anchor > through {
         *anchor = 0;
     }
+    let trigger = turn.trigger;
     *anchor = (*anchor).min(trigger.saturating_sub(1));
     let entries = entries_for_turn(eja, *anchor, through, trigger)?;
     let entry_msgs: Vec<Value> = entries
@@ -346,16 +359,8 @@ fn project_window(
             // that reply as journal evidence, never as an assistant prefill.
             if entry.id > trigger && matches!(entry.fact, Fact::Said { .. }) {
                 Ok(user_message(serde_json::to_string(entry)?))
-            } else if entry.id <= turn_start_head
-                && matches!(entry.fact, Fact::Acted { .. } | Fact::Returned { .. })
-            {
-                Ok(bound_entry_message(
-                    entry,
-                    render_entry(entry)?,
-                    PRIOR_TOOL_BYTES,
-                ))
             } else {
-                render_entry(entry)
+                render_entry(entry, entry.id <= turn.start_head)
             }
         })
         .collect::<eja_core::Result<_>>()?;
@@ -601,11 +606,7 @@ fn bound_entry_message(entry: &Entry, message: Value, budget: usize) -> Value {
     let raw = message["content"].as_str().unwrap_or("");
     let suffix = match &entry.fact {
         Fact::Returned { outcome, .. } => {
-            let status = match outcome {
-                Outcome::Observed(_) => "observed",
-                Outcome::Failed(_) => "failed",
-                Outcome::Unknown(_) => "unknown",
-            };
+            let status = outcome_status(outcome);
             format!(" [status={status}; truncated; read fact {}]", entry.id)
         }
         _ => format!(" [truncated; read fact {}]", entry.id),
@@ -710,11 +711,29 @@ fn render_anchor_header(eja: &eja, anchor: Id, budget: usize) -> eja_core::Resul
     Ok(Some(user_message(rendered)))
 }
 
-fn render_entry(entry: &Entry) -> eja_core::Result<Value> {
-    match &entry.fact {
-        Fact::Said { text, .. } => Ok(json!({ "role": "assistant", "content": text })),
-        _ => Ok(user_message(serde_json::to_string(entry)?)),
+fn outcome_status(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Observed(_) => "observed",
+        Outcome::Failed(_) => "failed",
+        Outcome::Unknown(_) => "unknown",
     }
+}
+
+fn render_entry(entry: &Entry, historical: bool) -> eja_core::Result<Value> {
+    let fact = match &entry.fact {
+        Fact::Said { text } => return Ok(json!({ "role": "assistant", "content": text })),
+        Fact::Acted { capability, .. } if historical => {
+            json!({ "kind": "acted", "capability": capability })
+        }
+        Fact::Returned { action, outcome } if historical => {
+            json!({ "kind": "returned", "action": action, "outcome": { "status": outcome_status(outcome) } })
+        }
+        _ => return Ok(user_message(serde_json::to_string(entry)?)),
+    };
+    Ok(user_message(
+        json!({ "id": entry.id, "at": entry.at, "fact": fact, "details_omitted": true })
+            .to_string(),
+    ))
 }
 
 fn user_message(content: impl Into<String>) -> Value {
@@ -1512,6 +1531,44 @@ mod tests {
     }
 
     #[test]
+    fn queued_turn_projects_prior_tool_facts_but_keeps_new_results() -> eja_core::Result<()> {
+        let eja = eja::open(":memory:")?;
+        eja.notice(Source::Person, "first turn")?;
+        let trigger = eja.notice(Source::Person, "queued turn")?;
+        let prior = eja.act(trigger, "shell", json!({"command": "prior command"}))?;
+        let prior_receipt = eja.finish(prior.id, Outcome::Failed("prior result".into()))?;
+        let turn = TurnRevision {
+            trigger,
+            start_head: eja.revision()?,
+        };
+        let current = eja.act(
+            turn.start_head,
+            "shell",
+            json!({"command": "current command"}),
+        )?;
+        let current_receipt = eja.finish(current.id, Outcome::Observed("current result".into()))?;
+        let window = project_window(&eja, &mut 0, current_receipt.id, 4096, turn)?;
+        let facts = window
+            .iter()
+            .map(|message| serde_json::from_str::<Value>(message["content"].as_str().unwrap()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let projected = |id| facts.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(
+            projected(prior.id)["fact"],
+            json!({"kind": "acted", "capability": "shell"})
+        );
+        assert_eq!(
+            projected(prior_receipt.id)["fact"],
+            json!({"kind": "returned", "action": prior.id, "outcome": {"status": "failed"}})
+        );
+        assert_eq!(
+            projected(current_receipt.id)["fact"]["outcome"]["detail"],
+            "current result"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn anchor_header_surfaces_unsettled_unknowns_and_capped_receipts_keep_status(
     ) -> eja_core::Result<()> {
         let eja = eja::open(":memory:")?;
@@ -1530,15 +1587,22 @@ mod tests {
         assert_eq!(unknowns[0]["id"], unk.id);
         assert_eq!(unknowns[0]["action"], act.id);
 
-        eja.finish(act.id, Outcome::Observed("deploy ok".into()))?;
+        let receipt = eja.finish(act.id, Outcome::Observed("deploy ok".into()))?;
         let trigger2 = eja.notice(Source::Person, "再看一次")?;
         let mut anchor2 = anchor;
         let window2 = project_window_through(&eja, &mut anchor2, trigger2, 1024, trigger2)?;
         assert_eq!(anchor2, anchor);
         assert_eq!(window2[0], window[0]);
-        assert!(window2.iter().any(|m| m["content"]
-            .as_str()
-            .is_some_and(|s| s.contains("deploy ok"))));
+        let projected = window2
+            .iter()
+            .filter_map(|msg| serde_json::from_str::<Value>(msg["content"].as_str()?).ok())
+            .find(|fact| fact["id"] == receipt.id)
+            .expect("projected receipt");
+        assert_eq!(projected["id"], receipt.id);
+        assert_eq!(projected["fact"]["action"], act.id);
+        assert_eq!(projected["fact"]["outcome"], json!({"status":"observed"}));
+        assert_eq!(projected["details_omitted"], true);
+        assert_eq!(eja.evidence(receipt.id)?.entry.fact, receipt.fact);
 
         for i in 0..4 {
             eja.notice(

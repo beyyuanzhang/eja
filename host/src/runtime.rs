@@ -6,7 +6,7 @@ use crate::hands::{activity_label, format_local_unix, Hands, ANSWER_WITH_RECEIPT
 use crate::http::truncate_utf8;
 use crate::llm::{
     apply_tool_exchange, expire_tool_images, list_models, project_window_through, tool_messages,
-    Brain, HttpBrain, ToolCall, ToolOutput,
+    Brain, HttpBrain, ToolCall, ToolOutput, TurnRevision,
 };
 use crate::mcp::CapabilityStatus;
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
@@ -942,8 +942,10 @@ impl HostRuntime {
                     &self.eja,
                     &mut anchor,
                     step_journal_head,
-                    trigger_id,
-                    policy_head,
+                    TurnRevision {
+                        trigger: trigger_id,
+                        start_head: policy_head,
+                    },
                     window_max_bytes,
                 )
                 .map_err(|err| format!("重投影日志窗口失败: {err}"))?;
