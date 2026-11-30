@@ -9,7 +9,7 @@ use crate::llm::{
     apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
     HttpBrain, ToolCall, ToolOutput,
 };
-use crate::mcp::{execute_local_capability, CapabilityStatus};
+use crate::mcp::CapabilityStatus;
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::{
@@ -478,38 +478,34 @@ impl HostRuntime {
             .lock()
             .map(|hands| hands.worker_tools())
             .unwrap_or_default();
-        let tool_map: HashMap<String, String> = worker_tools
+        let tool_map: HashMap<String, ToolSpec> = worker_tools
             .iter()
-            .map(|spec| (spec.name.clone(), spec.capability.clone()))
+            .map(|spec| (spec.name.clone(), spec.clone()))
             .collect();
         let hands = Arc::clone(&self.hands);
         let sandbox = self.sandbox.with_cancel(Arc::new(AtomicBool::new(false)));
         let data_dir = self.data_dir.clone();
         let emit_for_runner = Arc::clone(&self.emit);
         let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
-            let capability = tool_map.get(name).map(String::as_str).unwrap_or(name);
-            let local = hands.lock().ok().and_then(|h| h.resolve_local(capability));
-            if let Some(resolved) = local {
-                return match resolved {
-                    Ok(local_cap) => {
-                        let scoped = sandbox.with_cancel(Arc::clone(cancel));
-                        execute_local_capability(local_cap, &scoped, &data_dir, tag, input)
-                    }
-                    Err(err) => Outcome::Failed(err).into(),
-                };
-            }
-            let (owner, execution) = match hands.lock() {
-                Ok(mut h) => h.call_capability(capability, tag, input),
-                Err(_) => (None, Outcome::Failed("能力池锁异常".into()).into()),
+            let Some(spec) = tool_map.get(name) else {
+                return Outcome::Failed(format!("未知后台工具: {name}")).into();
             };
-            if matches!(execution.outcome, Outcome::Observed(_)) {
-                if let Some(cap_id) = owner.filter(|id| id != "shell") {
-                    (emit_for_runner)(json!({
-                        "event": "capability_changed",
-                        "id": cap_id,
-                        "capability": capability,
-                    }));
-                }
+            let prepared = hands
+                .lock()
+                .map_err(|_| "能力池锁异常".to_string())
+                .and_then(|hands| hands.prepare_worker_call(spec));
+            let call = match prepared {
+                Ok(call) => call,
+                Err(err) => return Outcome::Failed(err).into(),
+            };
+            let scoped = sandbox.with_cancel(Arc::clone(cancel));
+            let execution = call.execute(&scoped, &data_dir, tag, input);
+            if call.owner() != "shell" && matches!(execution.outcome, Outcome::Observed(_)) {
+                (emit_for_runner)(json!({
+                    "event": "capability_changed",
+                    "id": call.owner(),
+                    "capability": spec.capability,
+                }));
             }
             execution
         });
@@ -545,12 +541,15 @@ impl HostRuntime {
             emit: Arc::clone(&self.emit),
             notify_done,
         });
-        Ok(ToolOutput::Value(json!({
-            "status": "dispatched",
-            "aja_id": summary.id,
-            "title": summary.title,
-            "max_steps": summary.max_steps
-        })))
+        match summary {
+            Ok(summary) => Ok(ToolOutput::Value(json!({
+                "status": "dispatched",
+                "aja_id": summary.id,
+                "title": summary.title,
+                "max_steps": summary.max_steps
+            }))),
+            Err(message) => Ok(ToolOutput::Value(json!({ "error": message }))),
+        }
     }
 
     fn next_wake_delay(&self) -> Result<Option<Duration>, String> {

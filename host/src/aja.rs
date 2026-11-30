@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const MAX_HISTORY: usize = 32;
+const MAX_RUNNING_AJAS: usize = 4;
 const DEFAULT_AJA_MAX_STEPS: u32 = 24;
 const MAX_AJA_STEPS: u32 = 48;
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
@@ -125,7 +126,14 @@ impl AjaManager {
         out
     }
 
-    pub fn spawn(&self, req: AjaSpawnRequest) -> AjaSummary {
+    pub fn spawn(&self, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
+        if self
+            .records
+            .lock()
+            .is_ok_and(|guard| guard.iter().filter(|item| item.status == "running").count() >= MAX_RUNNING_AJAS)
+        {
+            return Err(format!("后台任务已达并发上限（{MAX_RUNNING_AJAS}）"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let max_steps = req
             .max_steps
@@ -168,13 +176,24 @@ impl AjaManager {
         let records = Arc::clone(&self.records);
         let cancels = Arc::clone(&self.cancels);
         let completion_tx = self.completion_tx.clone();
+        let spawn_emit = Arc::clone(&req.emit);
         let initial_return = initial.clone();
 
-        thread::spawn(move || {
+        if let Err(error) = thread::Builder::new().name(format!("aja-{id}")).spawn(move || {
             run_worker(id, max_steps, req, cancel, records, cancels, completion_tx);
-        });
+        }) {
+            if let Ok(mut guard) = self.records.lock() {
+                guard.retain(|item| item.id != id);
+            }
+            if let Ok(mut guard) = self.cancels.lock() {
+                guard.remove(&id);
+            }
+            (spawn_emit)(json!({ "event": "aja_update_removed", "aja_id": id }));
+            let error = format!("后台任务线程创建失败: {error}");
+            return Err(error);
+        }
 
-        initial_return
+        Ok(initial_return)
     }
 }
 
@@ -471,29 +490,45 @@ mod tests {
             has_api_key: true,
             models: vec!["m".into()],
         };
-        let spawned = mgr.spawn(AjaSpawnRequest {
-            title: "测试后台任务".into(),
-            goal: "运行 echo hi 并汇报".into(),
-            context: None,
-            max_steps: Some(4),
-            provider,
-            model: "m".into(),
-            system_preamble: String::new(),
-            tools: Vec::new(),
-            brain: Arc::new(MockWorkerBrain {
-                calls: AtomicUsize::new(0),
-            }),
-            tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
-                thread::sleep(Duration::from_millis(40));
-                Outcome::Observed("hi".into()).into()
-            }),
-            emit: Arc::new(move |ev| {
-                events_sink.lock().unwrap().push(ev);
-            }),
-            notify_done: Arc::new(move || {
-                done_clone.store(true, Ordering::Relaxed);
-            }),
-        });
+        let spawn_request = |provider: ProviderConfig,
+                             title: &'static str,
+                             goal: &'static str,
+                             max_steps: u32,
+                             done_flag: Arc<AtomicBool>|
+         -> AjaSpawnRequest {
+            AjaSpawnRequest {
+                title: title.into(),
+                goal: goal.into(),
+                context: None,
+                max_steps: Some(max_steps),
+                provider,
+                model: "m".into(),
+                system_preamble: String::new(),
+                tools: Vec::new(),
+                brain: Arc::new(MockWorkerBrain {
+                    calls: AtomicUsize::new(0),
+                }),
+                tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
+                    thread::sleep(Duration::from_millis(40));
+                    Outcome::Observed("hi".into()).into()
+                }),
+                emit: Arc::new(move |ev| {
+                    events_sink.lock().unwrap().push(ev);
+                }),
+                notify_done: Arc::new(move || {
+                    done_flag.store(true, Ordering::Relaxed);
+                }),
+            }
+        };
+        let spawned = mgr
+            .spawn(spawn_request(
+                provider.clone(),
+                "测试后台任务",
+                "运行 echo hi 并汇报",
+                4,
+                Arc::clone(&done_clone),
+            ))
+            .unwrap();
         assert_eq!(spawned.id, 1);
         assert_eq!(spawned.status, "running");
 
@@ -508,5 +543,46 @@ mod tests {
         assert!(completions[0].summary.contains("后台任务已完成"));
         let summary = mgr.get(1).unwrap();
         assert_eq!(summary.status, "completed");
+    }
+
+    #[test]
+    fn aja_rejects_spawns_over_running_limit() {
+        let mgr = AjaManager::new();
+        let provider = ProviderConfig {
+            id: "p1".into(),
+            name: "Mock".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: "http://localhost".into(),
+            api_key: "k".into(),
+            has_api_key: true,
+            models: vec!["m".into()],
+        };
+        let request = || -> AjaSpawnRequest {
+            AjaSpawnRequest {
+                title: "blocked".into(),
+                goal: "blocked".into(),
+                context: None,
+                max_steps: Some(1),
+                provider: provider.clone(),
+                model: "m".into(),
+                system_preamble: String::new(),
+                tools: Vec::new(),
+                brain: Arc::new(MockWorkerBrain {
+                    calls: AtomicUsize::new(0),
+                }),
+                tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
+                    while !_cancel.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Outcome::Failed("cancelled".into()).into()
+                }),
+                emit: Arc::new(|_| {}),
+                notify_done: Arc::new(|| {}),
+            }
+        };
+        for _ in 0..MAX_RUNNING_AJAS {
+            mgr.spawn(request()).unwrap();
+        }
+        assert!(mgr.spawn(request()).is_err());
     }
 }
