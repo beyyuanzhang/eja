@@ -943,6 +943,7 @@ impl HostRuntime {
                     &mut anchor,
                     step_journal_head,
                     trigger_id,
+                    policy_head,
                     window_max_bytes,
                 )
                 .map_err(|err| format!("重投影日志窗口失败: {err}"))?;

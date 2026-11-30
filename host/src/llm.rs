@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 pub const WINDOW_MAX_BYTES: usize = 256 * 1024;
+const PRIOR_TOOL_BYTES: usize = 600;
 const TOOL_IMAGE_CONTEXT: &str = "图像来自工具调用 ";
 
 #[derive(Debug, Clone)]
@@ -293,6 +294,7 @@ pub fn apply_tool_exchange(
     anchor: &mut Id,
     before: Id,
     trigger: Id,
+    turn_start_head: Id,
     max_bytes: usize,
 ) -> eja_core::Result<()> {
     let (head, tail) = match exchange {
@@ -304,7 +306,7 @@ pub fn apply_tool_exchange(
         None => (eja.revision()?, Vec::new()),
     };
     let budget = max_bytes.saturating_sub(messages_bytes(&tail));
-    let mut prefix = project_window_through(eja, anchor, head, budget, trigger)?;
+    let mut prefix = project_window(eja, anchor, head, budget, trigger, turn_start_head)?;
     prefix.extend(tail);
     *messages = prefix;
     Ok(())
@@ -317,6 +319,17 @@ pub fn project_window_through(
     through: Id,
     max_bytes: usize,
     trigger: Id,
+) -> eja_core::Result<Vec<Value>> {
+    project_window(eja, anchor, through, max_bytes, trigger, through)
+}
+
+fn project_window(
+    eja: &eja,
+    anchor: &mut Id,
+    through: Id,
+    max_bytes: usize,
+    trigger: Id,
+    turn_start_head: Id,
 ) -> eja_core::Result<Vec<Value>> {
     if max_bytes == 0 {
         return Ok(Vec::new());
@@ -333,6 +346,14 @@ pub fn project_window_through(
             // that reply as journal evidence, never as an assistant prefill.
             if entry.id > trigger && matches!(entry.fact, Fact::Said { .. }) {
                 Ok(user_message(serde_json::to_string(entry)?))
+            } else if entry.id <= turn_start_head
+                && matches!(entry.fact, Fact::Acted { .. } | Fact::Returned { .. })
+            {
+                Ok(bound_entry_message(
+                    entry,
+                    render_entry(entry)?,
+                    PRIOR_TOOL_BYTES,
+                ))
             } else {
                 render_entry(entry)
             }
