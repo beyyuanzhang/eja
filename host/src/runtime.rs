@@ -5,8 +5,8 @@ use crate::config::{
 use crate::hands::{activity_label, format_local_unix, Hands, ANSWER_WITH_RECEIPT};
 use crate::http::truncate_utf8;
 use crate::llm::{
-    apply_tool_exchange, expire_tool_images, list_models, project_window_through, tool_messages,
-    Brain, HttpBrain, ToolCall, ToolOutput, TurnRevision,
+    apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
+    HttpBrain, ToolCall, ToolOutput,
 };
 use crate::mcp::CapabilityStatus;
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
@@ -790,20 +790,17 @@ impl HostRuntime {
                 .eja
                 .revision()
                 .map_err(|err| (false, format!("读取日志版本失败: {err}")))?;
+            let turn = state::begin_turn(&self.eja, trigger_id, head)
+                .map_err(|err| (false, format!("保存回合起点失败: {err}")))?;
             let mut next_anchor = self.anchor;
-            let messages = project_window_through(
-                &self.eja,
-                &mut next_anchor,
-                head,
-                window_max_bytes,
-                trigger_id,
-            )
-            .map_err(|err| (false, format!("构建日志窗口失败: {err}")))?;
+            let messages =
+                project_window(&self.eja, &mut next_anchor, head, window_max_bytes, turn)
+                    .map_err(|err| (false, format!("构建日志窗口失败: {err}")))?;
             self.persist_anchor(next_anchor)
                 .map_err(|err| (false, err))?;
-            Ok((provider, model, messages, head))
+            Ok((provider, model, messages, head, turn))
         })();
-        let (provider, model, mut messages, policy_head) = match setup {
+        let (provider, model, mut messages, policy_head, turn) = match setup {
             Ok(ready) => ready,
             Err((clear_retry, msg)) => {
                 if clear_retry {
@@ -832,7 +829,7 @@ impl HostRuntime {
             数据目录：{data_dir_str}\n\
             能力配置：{data_dir_str}/capabilities.json（支持 exec 本地插件、stdio 与 http MCP，变更自动热加载；宿主为每个能力注入 EJA_CAPABILITY_ID 与私有目录 EJA_CAPABILITY_DATA_DIR，前端通过 HostClient 的 callCapability / capabilityChanged / isCapabilityEnabled 经宿主网关消费能力，不得绕开宿主直读能力私有数据文件）\n\
             本地时区：{}{local_now}\n\n\
-            前置消息是主体日志（旧日志滑出上下文窗口后折叠为活跃挂念与未决未知；跨回合约定、长期偏好与待办须通过 keep 保持，滑出窗口的历史细节用 search/read 检索）。\n\
+            前置消息是主体日志。历史工具记录有 details_omitted 时，用 read 按该条记录的 id 读取参数或回执原文。旧日志滑出窗口后折叠为活跃挂念与未决未知；更早的细节可用 search 查找。跨回合约定、长期偏好与待办须通过 keep 保持。\n\
             最后一条用户消息、定时提醒或检查命中触发本回合。不调工具时的文本回复会发送给人；定时或守望检查未满足触发条件时回复留空以保持沉默，不要播报“仍为空/未就绪”。\n\
             工具回执记录工具返回的内容。区分实测、失败、未知与推断；未经工具回执证实的外部动作不得声称已执行。若要宣告检查通过，请引用对应规则的命中记录。",
             self.local_tz
@@ -942,10 +939,7 @@ impl HostRuntime {
                     &self.eja,
                     &mut anchor,
                     step_journal_head,
-                    TurnRevision {
-                        trigger: trigger_id,
-                        start_head: policy_head,
-                    },
+                    turn,
                     window_max_bytes,
                 )
                 .map_err(|err| format!("重投影日志窗口失败: {err}"))?;
@@ -2170,6 +2164,60 @@ for line in sys.stdin:
         assert!(!settled.has_pending_trigger());
         settled.process_pending_turn();
         assert_eq!(brain.judge_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completed_tool_receipt_survives_retry_and_restart_of_the_same_turn() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("eja");
+            let brain = Arc::new(ScriptedBrain {
+                replies: Mutex::new(vec![
+                    Ok(tool_reply(
+                        "inspect",
+                        "shell",
+                        json!({"command": "cat fixture.txt"}),
+                    )),
+                    Err("HTTP 503: temporary after tool execution".into()),
+                    Ok(text_reply("恢复完成")),
+                    Ok(text_reply("下一轮完成")),
+                ]),
+                seen_windows: Mutex::new(Vec::new()),
+            });
+            let mut rt =
+                HostRuntime::open_with_brain(data_dir.clone(), brain.clone(), Arc::new(|_| {}))
+                    .unwrap();
+            fs::write(data_dir.join("fixture.txt"), "RETRY_RECEIPT_MARKER").unwrap();
+            rt.save_config(configured(vec![]));
+            rt.handle_user_message("读取文件");
+            assert!(rt.has_pending_trigger());
+            assert!(rt.retry_at.is_some());
+
+            if restart {
+                drop(rt);
+                rt = HostRuntime::open_with_brain(data_dir, brain.clone(), Arc::new(|_| {}))
+                    .unwrap();
+                rt.process_pending_turn();
+            } else {
+                rt.retry_at = Some(Instant::now());
+                rt.tick_timers().unwrap();
+            }
+            assert!(!rt.has_pending_trigger());
+            rt.handle_user_message("继续下一轮");
+
+            let windows = brain.seen_windows.lock().unwrap();
+            let contains = |index: usize, text: &str| {
+                windows[index].iter().any(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(text))
+                })
+            };
+            assert!(contains(1, "RETRY_RECEIPT_MARKER"));
+            assert!(contains(2, "RETRY_RECEIPT_MARKER"), "restart={restart}");
+            assert!(!contains(3, "RETRY_RECEIPT_MARKER"));
+            assert!(contains(3, "details_omitted"));
+        }
     }
 
     #[test]

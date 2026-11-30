@@ -1,6 +1,6 @@
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::http::{get_bytes, post_stream, truncate_utf8, HttpError};
-use crate::state::entries_for_turn;
+use crate::state::{entries_for_turn, TurnRevision};
 use crate::tool::{ModelImage, ToolSpec};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use eja_core::{eja, Entry, Evidence, Fact, Id, Outcome};
@@ -286,12 +286,6 @@ pub fn expire_tool_images(messages: &mut Vec<Value>, provider: &ProviderKind) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct TurnRevision {
-    pub trigger: Id,
-    pub start_head: Id,
-}
-
 pub fn apply_tool_exchange(
     exchange: Option<Vec<Value>>,
     messages: &mut Vec<Value>,
@@ -317,6 +311,7 @@ pub fn apply_tool_exchange(
 }
 
 /// Project a turn at a fixed revision, keeping its triggering notice in the window.
+#[cfg(test)]
 pub fn project_window_through(
     eja: &eja,
     anchor: &mut Id,
@@ -336,7 +331,7 @@ pub fn project_window_through(
     )
 }
 
-fn project_window(
+pub fn project_window(
     eja: &eja,
     anchor: &mut Id,
     through: Id,

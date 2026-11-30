@@ -10,7 +10,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const META_STATE: &str = "host.state";
+const META_TURN_START: &str = "host.turn_start";
 const MAX_PROACTIVE_HISTORY: usize = 256;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct TurnRevision {
+    pub trigger: Id,
+    pub start_head: Id,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -144,6 +151,19 @@ pub fn next_trigger(eja: &eja) -> Result<Option<(Id, Source)>> {
     let cursor = state.turn_cursor;
     let head = eja.revision()?;
     find_trigger(&eja.entries_after(cursor, head)?, |key| eja.get_meta(key))
+}
+
+pub fn begin_turn(eja: &eja, trigger: Id, head: Id) -> Result<TurnRevision> {
+    let started: Option<TurnRevision> = decode_meta(eja.get_meta(META_TURN_START)?)?;
+    if let Some(started) = started.filter(|started| started.trigger == trigger) {
+        return Ok(started);
+    }
+    let started = TurnRevision {
+        trigger,
+        start_head: head,
+    };
+    eja.transaction(|tx| write_meta(tx, META_TURN_START, &started))?;
+    Ok(started)
 }
 
 /// Atomically record an optional reply and advance the host turn cursor for `trigger`.
