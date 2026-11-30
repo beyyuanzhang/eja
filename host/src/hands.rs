@@ -1,5 +1,5 @@
 use crate::config::CapabilityConfig;
-use crate::mcp::{CapabilityPool, CapabilityStatus, LocalCapability};
+use crate::mcp::{CapabilityCall, CapabilityPool, CapabilityStatus};
 use crate::oauth::OAuthToken;
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::watch::{self, WakeAlarm, WakeGuard};
@@ -96,8 +96,11 @@ impl Hands {
         self.capabilities.owner_id(capability)
     }
 
-    pub fn resolve_local(&self, capability: &str) -> Option<Result<LocalCapability, String>> {
-        self.capabilities.resolve_local(capability, &self.data_dir)
+    pub fn prepare_worker_call(&self, spec: &ToolSpec) -> Result<CapabilityCall, String> {
+        if !self.is_current(spec) {
+            return Err("能力已关闭或变更".into());
+        }
+        self.capabilities.prepare(&spec.capability)
     }
 
     pub fn call_capability(

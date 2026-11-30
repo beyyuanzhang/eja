@@ -28,10 +28,11 @@ eja-host --daemon --data-dir "<data_dir>"
 - 检索结果超出工具预算时按排序保留装得下的完整事实，并标记 `truncated`。检索仍受返回条数与字节预算限制，日志增长会改变同一线索的可见结果。
 - `capabilities.json` 保存统一能力数组（内嵌默认常驻的 `builtin` `shell` 能力、自由实现的 `exec` 本地插件能力，以及 `stdio` / `http` MCP 能力），文件变更在运行期自动热加载。宿主在启动 `exec` 与 `stdio` 能力进程时注入 `EJA_CAPABILITY_ID`、`EJA_CAPABILITY_DATA_DIR`（即 `capabilities/<id>/data/`）与 `eja_DATA_DIR`。`exec` 插件通过 `stdin` 接收参数 JSON、向 `stdout` 输出结果文本（退出码 `0` 为 `Observed`，非 `0` 为 `Failed`），零协议框架绑定。HTTP 能力支持标准 MCP OAuth 2.1（RFC 9728 / RFC 8414 元数据发现、RFC 7591 动态客户端注册 + PKCE 本地回环回调，以及 RFC 8628 设备码授权流；要求预注册 Client ID 的服务可在能力键值中提供 `X-OAuth-Client-Id`）；OAuth Token 保存在内核目录 `oauth.json` 并由宿主自动注入与刷新，`capabilities.json` 无需保存明文 Token。
 - `ui/` 保存用户空间前端源码，`ui/Sources/ejaClient` 归出厂应用所有并在更新时自动同步，`ui/libejaUI.dylib` 仅作为编译缓存。运行 `ui/apply.sh` 会生成 `ui/libejaUI.dylib`，eja 空闲时沿用当前数据目录重启，启动器加载新的动态库。应用更新时，启动器自动同步 `ejaClient` 并重编 `ui/`；重编失败、加载失败、上次启动异常退出或启动时按住 Option 键会回退到出厂界面，并将原因写入主体日志。
+- 成功构建后，`ui/apply.sh` 会在本地 `ui/.versions/` 保存自定义界面源码 `Sources/ejaApp`。用 `ui/apply.sh --history` 列出版本，用 `ui/apply.sh --restore <版本>` 重新构建并恢复。恢复失败保留现有界面，恢复成功前也会保存当前源码草稿。
 
 `exec` 插件可直接向 `stdout` 输出图像，MCP 服务可通过 `image` 内容块返回图像。JPEG、PNG、GIF 和 WebP 共用模型图像接口。图像只发给收到该工具回执的下一步模型请求。主体日志只保存文字回执，模型请求会用 `images_omitted` 表明超出窗口而省略的图像数。
 
-`stdio` 和 Streamable HTTP MCP 服务须支持 `2026-07-28`。OpenAI 和 Anthropic 官方端点的提示缓存参数由 Provider 适配器设置。
+`stdio` 和 Streamable HTTP MCP 服务须支持 `2026-07-28`。同一 MCP 连接同时处理一个调用。连接繁忙时，新的调用会立即返回失败，其它连接和对话可继续。OpenAI 和 Anthropic 官方端点的提示缓存参数由 Provider 适配器设置。
 
 前端与 `eja-host` 使用同一构建的协议 v3，不做旧版本兼容。
 

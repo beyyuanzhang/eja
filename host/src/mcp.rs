@@ -17,7 +17,7 @@ use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver},
-    Arc, Mutex,
+    Arc, Mutex, TryLockError,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -516,11 +516,7 @@ fn parse_http_jsonrpc(body: &str, id: u64) -> Result<Value, String> {
 
 enum ActiveConnection {
     Builtin,
-    Exec {
-        command: String,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-    },
+    Exec,
     Stdio(StdioConnection),
     Http(HttpConnection),
 }
@@ -537,7 +533,7 @@ impl ActiveConnection {
         match self {
             Self::Stdio(conn) => conn.request(method, params, timeout, cancel),
             Self::Http(conn) => conn.request(method, params, tool, timeout, cancel),
-            Self::Builtin | Self::Exec { .. } => Err(RequestError::Failed(
+            Self::Builtin | Self::Exec => Err(RequestError::Failed(
                 "非 MCP 能力不支持 JSON-RPC 请求".into(),
             )),
         }
@@ -546,7 +542,7 @@ impl ActiveConnection {
     fn refresh_http_auth(
         &mut self,
         cfg: &CapabilityConfig,
-        oauth: &mut OAuthStore,
+        oauth: &OAuthStore,
         error: &str,
     ) -> bool {
         let (Self::Http(http), CapabilityTransport::Http { headers, .. }) = (self, &cfg.transport)
@@ -566,15 +562,39 @@ impl ActiveConnection {
     fn is_alive(&mut self) -> bool {
         match self {
             Self::Stdio(conn) => !conn.broken && matches!(conn.child.try_wait(), Ok(None)),
-            Self::Builtin | Self::Exec { .. } | Self::Http(_) => true,
+            Self::Builtin | Self::Exec | Self::Http(_) => true,
         }
     }
 }
 
 struct ConnectedCapability {
-    connection: ActiveConnection,
+    connection: Arc<CapabilityConnection>,
     tools: Vec<CapabilityTool>,
     generation: u64,
+}
+
+struct CapabilityConnection {
+    transport: Mutex<Option<ActiveConnection>>,
+    retired: AtomicBool,
+}
+
+impl CapabilityConnection {
+    fn is_alive(&self) -> bool {
+        match self.transport.try_lock() {
+            Ok(mut transport) => transport.as_mut().is_some_and(ActiveConnection::is_alive),
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => false,
+        }
+    }
+}
+
+impl Drop for ConnectedCapability {
+    fn drop(&mut self) {
+        self.connection.retired.store(true, Ordering::Release);
+        if let Ok(mut transport) = self.connection.transport.try_lock() {
+            let _ = transport.take();
+        }
+    }
 }
 
 struct CapabilityEntry {
@@ -585,7 +605,7 @@ struct CapabilityEntry {
 
 pub struct CapabilityPool {
     sandbox: Sandbox,
-    oauth: OAuthStore,
+    oauth: Arc<OAuthStore>,
     entries: Vec<CapabilityEntry>,
     next_generation: u64,
 }
@@ -603,7 +623,7 @@ impl CapabilityPool {
     fn open(sandbox: Sandbox, core_dir: Option<TrustedDir>) -> Self {
         Self {
             sandbox,
-            oauth: OAuthStore::load(core_dir),
+            oauth: Arc::new(OAuthStore::load(core_dir)),
             entries: Vec::new(),
             next_generation: 1,
         }
@@ -651,7 +671,7 @@ impl CapabilityPool {
             {
                 return false;
             }
-            let connected = entry.connection.as_mut().ok().and_then(Option::as_mut);
+            let connected = entry.connection.as_ref().ok().and_then(Option::as_ref);
             if force || connected.is_some_and(|conn| !conn.connection.is_alive()) {
                 entry.connection = Ok(None);
             }
@@ -671,18 +691,19 @@ impl CapabilityPool {
                 && (connect_mcp || !config.transport.is_mcp())
                 && !matches!(entry.connection, Ok(Some(_)))
             {
-                entry.connection =
-                    connect_and_list(&self.sandbox, &mut self.oauth, config, data_dir).map(
-                        |(connection, tools)| {
-                            let generation = self.next_generation;
-                            self.next_generation += 1;
-                            Some(ConnectedCapability {
-                                connection,
-                                tools,
-                                generation,
-                            })
-                        },
-                    );
+                entry.connection = connect_and_list(&self.sandbox, &self.oauth, config, data_dir)
+                    .map(|(connection, tools)| {
+                        let generation = self.next_generation;
+                        self.next_generation += 1;
+                        Some(ConnectedCapability {
+                            connection: Arc::new(CapabilityConnection {
+                                transport: Mutex::new(Some(connection)),
+                                retired: AtomicBool::new(false),
+                            }),
+                            tools,
+                            generation,
+                        })
+                    });
             }
             self.entries.push(entry);
         }
@@ -691,7 +712,7 @@ impl CapabilityPool {
     pub fn disconnect_dead(&mut self) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if let Ok(Some(active)) = &mut entry.connection {
+            if let Ok(Some(active)) = &entry.connection {
                 if !active.connection.is_alive() {
                     entry.connection = Err("MCP 连接已关闭".into());
                     changed = true;
@@ -751,56 +772,99 @@ impl CapabilityPool {
         })
     }
 
+    pub fn prepare(&self, capability: &str) -> Result<CapabilityCall, String> {
+        if let Some(call) = self.entries.iter().find_map(|entry| {
+            let active = entry.connection.as_ref().ok()?.as_ref()?;
+            let tool = active
+                .tools
+                .iter()
+                .find(|tool| tool.capability == capability)?;
+            Some(CapabilityCall {
+                config: entry.config.clone(),
+                connection: Arc::clone(&active.connection),
+                tool: tool.clone(),
+                oauth: Arc::clone(&self.oauth),
+            })
+        }) {
+            return Ok(call);
+        }
+        if let Some(entry) = self.entries.iter().find(|entry| {
+            if entry.config.enabled {
+                return false;
+            }
+            let prefix = format!("cap.{}", route_component(&entry.config.id));
+            capability == prefix || capability.starts_with(&format!("{prefix}."))
+        }) {
+            return Err(format!("能力已关闭: {}", entry.config.id));
+        }
+        Err(format!("未知能力: {capability}"))
+    }
+
     pub fn call(
-        &mut self,
+        &self,
         capability: &str,
         output_tag: &str,
         input: &Value,
         data_dir: &TrustedDir,
     ) -> ToolExecution {
-        let Some((config, connection, tool)) = self.entries.iter_mut().find_map(|entry| {
-            let active = entry.connection.as_mut().ok()?.as_mut()?;
-            let tool = active
-                .tools
-                .iter()
-                .find(|tool| tool.capability == capability)?;
-            Some((&entry.config, &mut active.connection, tool))
-        }) else {
-            if let Some(entry) = self.entries.iter().find(|entry| {
-                if entry.config.enabled {
-                    return false;
-                }
-                let prefix = format!("cap.{}", route_component(&entry.config.id));
-                capability == prefix || capability.starts_with(&format!("{prefix}."))
-            }) {
-                return Outcome::Failed(format!("能力已关闭: {}", entry.config.id)).into();
-            }
-            return Outcome::Failed(format!("未知能力: {capability}")).into();
-        };
+        match self.prepare(capability) {
+            Ok(call) => call.execute(&self.sandbox, data_dir, output_tag, input),
+            Err(err) => Outcome::Failed(err).into(),
+        }
+    }
+}
+
+pub struct CapabilityCall {
+    config: CapabilityConfig,
+    connection: Arc<CapabilityConnection>,
+    tool: CapabilityTool,
+    oauth: Arc<OAuthStore>,
+}
+
+impl CapabilityCall {
+    pub fn owner(&self) -> &str {
+        &self.config.id
+    }
+
+    pub fn execute(
+        &self,
+        sandbox: &Sandbox,
+        data_dir: &TrustedDir,
+        output_tag: &str,
+        input: &Value,
+    ) -> ToolExecution {
+        if self.connection.retired.load(Ordering::Acquire) {
+            return Outcome::Failed("能力已关闭或变更".into()).into();
+        }
+        let cancel = sandbox.cancel_flag().as_ref();
+        if cancel.load(Ordering::Relaxed) {
+            return Outcome::Failed("能力调用已中止".into()).into();
+        }
         let args = if input.is_object() {
             input.clone()
         } else {
             json!({})
         };
-        match &connection {
-            ActiveConnection::Builtin => {
-                return execute_shell(&self.sandbox, data_dir, output_tag, input).into();
+        match &self.config.transport {
+            CapabilityTransport::Builtin => {
+                return execute_shell(sandbox, data_dir, output_tag, input).into();
             }
-            ActiveConnection::Exec {
+            CapabilityTransport::Exec {
                 command,
-                args: cmd_args,
+                args: command_args,
                 env,
+                ..
             } => {
-                let exec_env = match capability_env(config, env, data_dir) {
+                let env = match capability_env(&self.config, env, data_dir) {
                     Ok(env) => env,
                     Err(err) => return Outcome::Failed(err).into(),
                 };
                 let stdin_bytes = serde_json::to_vec(&args).unwrap_or_else(|_| b"{}".to_vec());
                 return run_process(
-                    &self.sandbox,
-                    command,
-                    cmd_args,
-                    &exec_env,
+                    sandbox,
+                    command.trim(),
+                    command_args,
+                    &env,
                     ProcessInput::Exec(&stdin_bytes),
                     data_dir.path(),
                     TOOL_TIMEOUT,
@@ -808,22 +872,45 @@ impl CapabilityPool {
                     output_tag,
                 );
             }
-            ActiveConnection::Stdio(_) | ActiveConnection::Http(_) => {}
+            CapabilityTransport::Stdio { .. } | CapabilityTransport::Http { .. } => {}
         }
+        let mut transport = match self.connection.transport.try_lock() {
+            Ok(transport) => transport,
+            Err(TryLockError::WouldBlock) => {
+                return Outcome::Failed(format!("能力正在执行其它调用: {}", self.owner())).into();
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                return Outcome::Failed("MCP 连接锁异常".into()).into()
+            }
+        };
+        let Some(transport) = transport
+            .as_mut()
+            .filter(|_| !self.connection.retired.load(Ordering::Acquire))
+        else {
+            return Outcome::Failed("能力已关闭或变更".into()).into();
+        };
         let request = |connection: &mut ActiveConnection| {
+            if self.connection.retired.load(Ordering::Acquire) {
+                return Err(RequestError::Failed("能力已关闭或变更".into()));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(RequestError::Failed("能力调用已中止".into()));
+            }
             connection.request(
                 "tools/call",
-                json!({ "name": tool.name, "arguments": args }),
-                Some(tool),
+                json!({ "name": self.tool.name, "arguments": args }),
+                Some(&self.tool),
                 TOOL_TIMEOUT,
-                Some(self.sandbox.cancel_flag().as_ref()),
+                Some(cancel),
             )
         };
-        let response = match request(connection) {
+        let response = match request(transport) {
             Err(RequestError::Failed(err))
-                if connection.refresh_http_auth(config, &mut self.oauth, &err) =>
+                if !cancel.load(Ordering::Relaxed)
+                    && !self.connection.retired.load(Ordering::Acquire)
+                    && transport.refresh_http_auth(&self.config, &self.oauth, &err) =>
             {
-                request(connection)
+                request(transport)
             }
             response => response,
         };
@@ -859,7 +946,7 @@ fn capability_env(
 
 fn connect_and_list(
     sandbox: &Sandbox,
-    oauth: &mut OAuthStore,
+    oauth: &OAuthStore,
     cfg: &CapabilityConfig,
     data_dir: &TrustedDir,
 ) -> Result<(ActiveConnection, Vec<CapabilityTool>), String> {
@@ -884,10 +971,9 @@ fn connect_and_list(
         }
         CapabilityTransport::Exec {
             command,
-            args,
-            env,
             description,
             schema,
+            ..
         } => {
             let trimmed = command.trim();
             if trimmed.is_empty() {
@@ -910,14 +996,7 @@ fn connect_and_list(
                 capability: format!("cap.{id}"),
                 http_header_params: Vec::new(),
             };
-            return Ok((
-                ActiveConnection::Exec {
-                    command: trimmed.to_string(),
-                    args: args.clone(),
-                    env: env.clone(),
-                },
-                vec![tool],
-            ));
+            return Ok((ActiveConnection::Exec, vec![tool]));
         }
         CapabilityTransport::Stdio { command, args, env } => {
             let stdio_env = capability_env(cfg, env, data_dir)?;
@@ -1111,80 +1190,63 @@ fn route_component(raw: &str) -> String {
     encoded
 }
 
-pub enum LocalCapability {
-    BuiltinShell,
-    Exec {
-        command: String,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-    },
-}
-
-impl CapabilityPool {
-    pub fn resolve_local(
-        &self,
-        capability: &str,
-        data_dir: &TrustedDir,
-    ) -> Option<Result<LocalCapability, String>> {
-        let (config, connection) = self.entries.iter().find_map(|entry| {
-            let active = entry.connection.as_ref().ok()?.as_ref()?;
-            active
-                .tools
-                .iter()
-                .any(|tool| tool.capability == capability)
-                .then_some((&entry.config, &active.connection))
-        })?;
-        match connection {
-            ActiveConnection::Builtin => Some(Ok(LocalCapability::BuiltinShell)),
-            ActiveConnection::Exec { command, args, env } => {
-                match capability_env(config, env, data_dir) {
-                    Ok(exec_env) => Some(Ok(LocalCapability::Exec {
-                        command: command.clone(),
-                        args: args.clone(),
-                        env: exec_env,
-                    })),
-                    Err(err) => Some(Err(err)),
-                }
-            }
-            ActiveConnection::Stdio(_) | ActiveConnection::Http(_) => None,
-        }
-    }
-}
-
-pub fn execute_local_capability(
-    local: LocalCapability,
-    sandbox: &Sandbox,
-    data_dir: &TrustedDir,
-    output_tag: &str,
-    input: &Value,
-) -> ToolExecution {
-    match local {
-        LocalCapability::BuiltinShell => execute_shell(sandbox, data_dir, output_tag, input).into(),
-        LocalCapability::Exec { command, args, env } => {
-            let payload = if input.is_object() {
-                input.clone()
-            } else {
-                json!({})
-            };
-            let stdin_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            run_process(
-                sandbox,
-                &command,
-                &args,
-                &env,
-                ProcessInput::Exec(&stdin_bytes),
-                data_dir.path(),
-                TOOL_TIMEOUT,
-                data_dir,
-                output_tag,
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_connection_keeps_its_tools_visible_and_retired_calls_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = TrustedDir::open(dir.path()).unwrap();
+        let sandbox = Sandbox::new(dir.path()).unwrap();
+        let mut pool = CapabilityPool::new(sandbox.clone());
+        let config = CapabilityConfig {
+            id: "test".into(),
+            name: "Test".into(),
+            enabled: true,
+            transport: CapabilityTransport::Http {
+                url: "http://127.0.0.1:1".into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let connection = Arc::new(CapabilityConnection {
+            transport: Mutex::new(Some(ActiveConnection::Http(HttpConnection::new(
+                "http://127.0.0.1:1",
+                &BTreeMap::new(),
+            )))),
+            retired: AtomicBool::new(false),
+        });
+        pool.entries.push(CapabilityEntry {
+            config: config.clone(),
+            oauth_code: None,
+            connection: Ok(Some(ConnectedCapability {
+                connection: Arc::clone(&connection),
+                tools: vec![CapabilityTool {
+                    name: "test".into(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    capability: "cap.test.test".into(),
+                    http_header_params: Vec::new(),
+                }],
+                generation: 1,
+            })),
+        });
+        let prepared = pool.prepare("cap.test.test").unwrap();
+        let active_call = connection.transport.lock().unwrap();
+        assert!(!pool.disconnect_dead());
+        assert_eq!(pool.tools().count(), 1);
+        assert!(matches!(
+            prepared.execute(&sandbox, &data_dir, "test", &json!({})).outcome,
+            Outcome::Failed(message) if message.contains("正在执行")
+        ));
+        drop(active_call);
+        pool.reload(&[], false, &data_dir);
+        assert!(matches!(
+            prepared.execute(&sandbox, &data_dir, "test", &json!({})).outcome,
+            Outcome::Failed(message) if message.contains("关闭或变更")
+        ));
+        assert!(connection.transport.lock().unwrap().is_none());
+    }
 
     #[test]
     fn routing_keeps_raw_ids_distinct_and_mcp_images_stay_attachments() {

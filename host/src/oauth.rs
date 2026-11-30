@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,7 +47,7 @@ impl OAuthToken {
 
 pub struct OAuthStore {
     core_dir: Option<TrustedDir>,
-    tokens: BTreeMap<String, OAuthToken>,
+    tokens: Mutex<BTreeMap<String, OAuthToken>>,
 }
 
 impl OAuthStore {
@@ -57,11 +57,14 @@ impl OAuthStore {
             .and_then(|dir| dir.read_file("oauth.json").ok())
             .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, OAuthToken>>(&bytes).ok())
             .unwrap_or_default();
-        Self { core_dir, tokens }
+        Self {
+            core_dir,
+            tokens: Mutex::new(tokens),
+        }
     }
 
-    pub fn access_token(&mut self, id: &str, url: &str) -> Option<String> {
-        let token = self.tokens.get(id)?.clone();
+    pub fn access_token(&self, id: &str, url: &str) -> Option<String> {
+        let token = self.tokens.lock().ok()?.get(id)?.clone();
         if !token.matches_url(url) {
             return None;
         }
@@ -73,24 +76,39 @@ impl OAuthStore {
         Some(token.access_token)
     }
 
-    pub fn refresh(&mut self, id: &str, url: &str) -> Option<String> {
-        let current = self.tokens.get(id)?.clone();
+    pub fn refresh(&self, id: &str, url: &str) -> Option<String> {
+        let current = self.tokens.lock().ok()?.get(id)?.clone();
         if !current.matches_url(url) {
             return None;
         }
         let updated = refresh_oauth_token(&current).ok()?;
         let access = updated.access_token.clone();
-        self.save(id, updated).ok()?;
+        let mut tokens = self.tokens.lock().ok()?;
+        let saved = tokens.get(id)?;
+        if saved != &current {
+            return saved.matches_url(url).then(|| saved.access_token.clone());
+        }
+        self.save_locked(&mut tokens, id, updated).ok()?;
         Some(access)
     }
 
-    pub fn save(&mut self, id: &str, token: OAuthToken) -> Result<(), String> {
-        let mut updated = self.tokens.clone();
+    pub fn save(&self, id: &str, token: OAuthToken) -> Result<(), String> {
+        let mut tokens = self.tokens.lock().map_err(|_| "OAuth 凭证锁异常")?;
+        self.save_locked(&mut tokens, id, token)
+    }
+
+    fn save_locked(
+        &self,
+        tokens: &mut BTreeMap<String, OAuthToken>,
+        id: &str,
+        token: OAuthToken,
+    ) -> Result<(), String> {
+        let mut updated = tokens.clone();
         updated.insert(id.to_string(), token);
         if let Some(dir) = &self.core_dir {
             write_json_atomic(dir, "oauth.json", &updated)?;
         }
-        self.tokens = updated;
+        *tokens = updated;
         Ok(())
     }
 }
@@ -963,7 +981,7 @@ mod tests {
     fn oauth_store_persists_in_core_dir_and_scopes_token_to_url() {
         let dir = tempfile::tempdir().unwrap();
         let core = TrustedDir::open(dir.path().to_path_buf()).unwrap();
-        let mut store = OAuthStore::load(Some(core.clone()));
+        let store = OAuthStore::load(Some(core.clone()));
         store
             .save(
                 "notion",
@@ -975,7 +993,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut reloaded = OAuthStore::load(Some(core));
+        let reloaded = OAuthStore::load(Some(core));
         assert_eq!(
             reloaded
                 .access_token("notion", "https://mcp.notion.com/mcp")
