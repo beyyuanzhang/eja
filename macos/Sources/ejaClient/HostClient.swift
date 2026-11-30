@@ -565,12 +565,11 @@ public final class HostClient: ObservableObject {
         connectionToken &+= 1
         let token = connectionToken
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if managesLaunchAgent {
-                Self.ensureLaunchAgent(executableURL: executableURL, dataDir: dataDir)
-            }
+            let managed = managesLaunchAgent
+                && Self.ensureLaunchAgent(executableURL: executableURL, dataDir: dataDir)
             let deadline = Date().addingTimeInterval(3.0)
             var fd = Self.connectUnixSocket(path: socketPath)
-            if fd == nil {
+            if fd == nil && !managed {
                 Self.spawnDetachedDaemon(executableURL: executableURL, dataDir: dataDir)
             }
             while Date() < deadline {
@@ -605,7 +604,8 @@ public final class HostClient: ObservableObject {
                     buffer.removeSubrange(buffer.startIndex...range.lowerBound)
                     if lineData.isEmpty { continue }
                     DispatchQueue.main.async { [weak self] in
-                        self?.handleEventLine(lineData)
+                        guard let self, self.connectionToken == token else { return }
+                        self.handleEventLine(lineData)
                     }
                 }
             }
@@ -715,7 +715,7 @@ public final class HostClient: ObservableObject {
         try? proc.run()
     }
 
-    private nonisolated static func ensureLaunchAgent(executableURL: URL, dataDir: URL) {
+    private nonisolated static func ensureLaunchAgent(executableURL: URL, dataDir: URL) -> Bool {
         let fm = FileManager.default
         let agentsDir = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
@@ -737,28 +737,27 @@ public final class HostClient: ObservableObject {
             if (try? Data(contentsOf: plistURL)) != data {
                 try data.write(to: plistURL, options: .atomic)
             }
-            let uid = getuid()
-            let boot = Process()
-            boot.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            boot.arguments = ["bootstrap", "gui/\(uid)", plistURL.path]
-            boot.standardOutput = FileHandle.nullDevice
-            boot.standardError = FileHandle.nullDevice
-            try boot.run()
-            boot.waitUntilExit()
+            let domain = "gui/\(getuid())"
+            return launchctl(["bootstrap", domain, plistURL.path])
+                || launchctl(["print", "\(domain)/ai.eja.daemon"])
         } catch {
-            // Fallback to detached spawn handled by caller.
+            return false
         }
     }
 
     private nonisolated static func bootoutLaunchAgent() {
-        let uid = getuid()
+        _ = launchctl(["bootout", "gui/\(getuid())/ai.eja.daemon"])
+    }
+
+    private nonisolated static func launchctl(_ arguments: [String]) -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["bootout", "gui/\(uid)/ai.eja.daemon"]
+        proc.arguments = arguments
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return }
+        guard (try? proc.run()) != nil else { return false }
         proc.waitUntilExit()
+        return proc.terminationStatus == 0
     }
 
     @discardableResult
