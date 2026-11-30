@@ -174,6 +174,7 @@ public final class AppUpdater: ObservableObject {
         _ update: AppUpdate,
         dataDir: String,
         baselineId: Int64,
+        canInstall: @escaping () -> Bool = { true },
         shutdown: @escaping () -> Void
     ) {
         guard !isBusy else { return }
@@ -204,6 +205,10 @@ public final class AppUpdater: ObservableObject {
                 guard !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: stagedApp)
                     return
+                }
+                guard canInstall() else {
+                    try? FileManager.default.removeItem(at: stagedApp)
+                    throw UpdaterError.message("eja 正在执行任务，请空闲后更新")
                 }
                 if !dataDir.isEmpty, baselineId >= 0 {
                     let dirURL = URL(fileURLWithPath: dataDir, isDirectory: true)
@@ -348,17 +353,19 @@ public final class AppUpdater: ObservableObject {
 
         await onInstalling()
 
-        if let shaURL = update.sha256URL, let dmgFilename = update.dmgFilename {
-            let (shaData, shaResp) = try await URLSession.shared.data(from: shaURL)
-            if let http = shaResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-               let shaText = String(data: shaData, encoding: .utf8),
-               let expected = parseExpectedSHA256(from: shaText, filename: dmgFilename) {
-                let fileData = try Data(contentsOf: dmgFile, options: .mappedIfSafe)
-                let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
-                guard actual == expected else {
-                    throw UpdaterError.message("安装包 SHA-256 校验不匹配")
-                }
-            }
+        guard let shaURL = update.sha256URL, let dmgFilename = update.dmgFilename else {
+            throw UpdaterError.message("发行版缺少安装包校验清单")
+        }
+        let (shaData, shaResp) = try await URLSession.shared.data(from: shaURL)
+        guard let http = shaResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let shaText = String(data: shaData, encoding: .utf8),
+              let expected = parseExpectedSHA256(from: shaText, filename: dmgFilename) else {
+            throw UpdaterError.message("无法读取安装包 SHA-256 校验值")
+        }
+        let fileData = try Data(contentsOf: dmgFile, options: .mappedIfSafe)
+        let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
+        guard actual == expected else {
+            throw UpdaterError.message("安装包 SHA-256 校验不匹配")
         }
 
         let mountPoint = workDir.appendingPathComponent("mount", isDirectory: true)
@@ -373,7 +380,13 @@ public final class AppUpdater: ObservableObject {
             throw UpdaterError.message("安装包中未找到 eja.app")
         }
 
-        let stagedApp = parentDir.appendingPathComponent(".eja-update-\(UUID().uuidString).app", isDirectory: true)
+        guard let bundle = Bundle(url: mountedApp), bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
+              bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == update.version else {
+            throw UpdaterError.message("安装包中的应用标识或版本与发行记录不符")
+        }
+        try runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", mountedApp.path])
+
+        let stagedApp = parentDir.appendingPathComponent(".eja-update-\(UUID().uuidString)", isDirectory: true)
         do {
             try runTool("/usr/bin/ditto", [mountedApp.path, stagedApp.path])
             _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedApp.path])
@@ -390,38 +403,52 @@ public final class AppUpdater: ObservableObject {
         dataDir: String
     ) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
-        let backupApp = targetApp.deletingLastPathComponent()
-            .appendingPathComponent(".eja-prev-\(UUID().uuidString).app", isDirectory: true)
-        let script = """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", swapAndRelaunchScript, "--", "\(pid)", stagedApp.path, targetApp.path, dataDir, "/usr/bin/open"]
+        try process.run()
+    }
+
+    nonisolated static let swapAndRelaunchScript = """
         PID="$1"
         STAGED="$2"
         TARGET="$3"
-        BACKUP="$4"
-        DATA_DIR="$5"
-        while kill -0 "$PID" 2>/dev/null; do sleep 0.05; done
-        if mv "$TARGET" "$BACKUP"; then
-          if mv "$STAGED" "$TARGET"; then
-            rm -rf "$BACKUP"
+        DATA_DIR="$4"
+        OPEN="$5"
+        BACKUP="$STAGED.previous"
+        PREVIOUS="$(dirname "$TARGET")/.$(basename "$TARGET").previous"
+        HEALTH_RESULT="$STAGED.healthcheck"
+        if [ -e "$HEALTH_RESULT" ]; then rm -rf "$HEALTH_RESULT"; fi
+        launch() {
+          if [ -n "$DATA_DIR" ]; then
+            "$OPEN" -n "$TARGET" --args --data-dir "$DATA_DIR"
           else
-            mv "$BACKUP" "$TARGET"
-            rm -rf "$STAGED"
-            exit 1
+            "$OPEN" -n "$TARGET"
           fi
-        else
+        }
+        validate() {
+          local open_status="$1"
+          [ "$open_status" -eq 0 ] || return 1
+          return 0
+        }
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.05; done
+        if ! mv "$TARGET" "$BACKUP"; then
           rm -rf "$STAGED"
           exit 1
         fi
-        if [ -n "$DATA_DIR" ]; then
-          exec /usr/bin/open -n "$TARGET" --args --data-dir "$DATA_DIR"
-        else
-          exec /usr/bin/open -n "$TARGET"
+        if mv "$STAGED" "$TARGET"; then
+          if launch && validate "$?"; then
+            rm -rf "$PREVIOUS" && mv "$BACKUP" "$PREVIOUS"
+            exit $?
+          fi
+          mv "$TARGET" "$STAGED" || exit 1
         fi
+        if mv "$BACKUP" "$TARGET"; then
+          rm -rf "$STAGED"
+          launch
+        fi
+        exit 1
         """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script, "--", "\(pid)", stagedApp.path, targetApp.path, backupApp.path, dataDir]
-        try process.run()
-    }
 
     @discardableResult
     private nonisolated static func runTool(_ executable: String, _ arguments: [String]) throws -> String {
