@@ -244,9 +244,12 @@ struct ContentView: View {
         .padding(.vertical, 8)
     }
 
+    private var canInstallUpdate: Bool {
+        client.isReady && client.status == "idle" && !client.ajas.contains { $0.status == "running" }
+    }
+
     @ViewBuilder
     private func updateActionsRow(update: AppUpdate, errorMessage: String?) -> some View {
-        let busyWithTurn = client.status != "idle"
         if let errorMessage {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(ejaTheme.danger)
@@ -260,17 +263,18 @@ struct ContentView: View {
             updater.installUpdate(
                 update,
                 dataDir: client.dataDir,
-                baselineId: ui.baselineId
+                baselineId: ui.baselineId,
+                canInstall: { canInstallUpdate }
             ) {
-                client.shutdown(wait: true)
+                client.shutdown(wait: true, stopDaemon: true)
             }
         } label: {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.body)
         }
         .buttonStyle(ejaIconButtonStyle())
-        .disabled(busyWithTurn)
-        .help(busyWithTurn ? "空闲后可更新" : "更新")
+        .disabled(!canInstallUpdate)
+        .help(canInstallUpdate ? "更新" : "连接且空闲后可更新")
         Button {
             updater.openReleasePage(update)
         } label: {

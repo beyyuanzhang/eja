@@ -51,6 +51,117 @@ struct ejaClientTests {
     }
 
     @Test
+    func updaterRestoresPreviousAppWhenOpenFails() throws {
+        for rejectNew in [false, true] {
+            let directory = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let target = directory.appendingPathComponent("eja.app")
+            let staged = directory.appendingPathComponent("candidate")
+            let previous = directory.appendingPathComponent(".eja.app.previous")
+            let launcher = directory.appendingPathComponent("open")
+            for app in [target, staged, previous] {
+                try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+            }
+            try "old".write(to: target.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+            try "new".write(to: staged.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+            try "earlier".write(to: previous.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+            let launchScript = #"""
+            #!/bin/sh
+            [ "$eja_TEST_REJECT_NEW" = 0 ] || [ "$(cat "$2/version")" = old ]
+            """#
+            try launchScript.write(to: launcher, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [
+                "-c", AppUpdater.swapAndRelaunchScript, "--",
+                String(Int32.max), staged.path, target.path, "", launcher.path,
+            ]
+            process.environment = ["eja_TEST_REJECT_NEW": rejectNew ? "1" : "0"]
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == (rejectNew ? 1 : 0))
+            let activeVersion = try String(contentsOf: target.appendingPathComponent("version"), encoding: .utf8)
+            let retainedVersion = try String(contentsOf: previous.appendingPathComponent("version"), encoding: .utf8)
+            #expect(activeVersion == (rejectNew ? "old" : "new"))
+            #expect(retainedVersion == (rejectNew ? "earlier" : "old"))
+            #expect(!FileManager.default.fileExists(atPath: staged.path))
+        }
+    }
+
+    @Test
+    func customUISourcesCanBeRestoredAfterAValidatedBuild() throws {
+        let directory = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let template = directory.appendingPathComponent("template")
+        let templateSource = template.appendingPathComponent("Sources/ejaApp")
+        let dataDir = directory.appendingPathComponent("data")
+        let tools = directory.appendingPathComponent("tools")
+        let manager = FileManager.default
+        try manager.createDirectory(at: templateSource, withIntermediateDirectories: true)
+        try manager.createDirectory(at: tools, withIntermediateDirectories: true)
+        try "fixture".write(to: template.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try "first".write(to: templateSource.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        #expect(UiRuntime.bootstrapIfNeeded(dataDir: dataDir, templateDir: template))
+
+        let swiftScript = #"""
+        #!/bin/sh
+        [ "$eja_TEST_BUILD_FAIL" = 0 ] || exit 42
+        package="$3"
+        mkdir -p "$package/.fake-build"
+        cp "$package/Sources/ejaApp/version" "$package/.fake-build/libejaUI.dylib"
+        if [ "$eja_TEST_EDIT_DURING_BUILD" = 1 ]; then
+          printf '%s' "changed while building" >"$package/Sources/ejaApp/version"
+        fi
+        case "$*" in *--show-bin-path*) printf '%s\n' "$package/.fake-build";; esac
+        """#
+        for (name, contents) in [("swift", swiftScript), ("codesign", "#!/bin/sh\nexit 0")] {
+            let executable = tools.appendingPathComponent(name)
+            try contents.write(to: executable, atomically: true, encoding: .utf8)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        }
+
+        let ui = dataDir.appendingPathComponent("ui")
+        let source = ui.appendingPathComponent("Sources/ejaApp/version")
+        let dylib = ui.appendingPathComponent("libejaUI.dylib")
+        func apply(_ arguments: [String] = [], fail: Bool = false, edit: Bool = false) throws -> (Int32, [String]) {
+            let run = Process()
+            let out = Pipe()
+            run.executableURL = ui.appendingPathComponent("apply.sh")
+            run.arguments = arguments
+            run.environment = [
+                "PATH": "\(tools.path):/usr/bin:/bin",
+                "eja_TEST_BUILD_FAIL": fail ? "1" : "0",
+                "eja_TEST_EDIT_DURING_BUILD": edit ? "1" : "0",
+            ]
+            run.standardOutput = out
+            try run.run()
+            let lines = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .split(separator: "\n").map(String.init)
+            run.waitUntilExit()
+            return (run.terminationStatus, lines)
+        }
+        #expect(try apply().0 == 0)
+        #expect(try apply().0 == 0)
+        let firstHistory = try apply(["--history"]).1
+        let first = try #require(firstHistory.first)
+        #expect(firstHistory.count == 1)
+        #expect(try apply(edit: true).0 != 0)
+        #expect(try apply(["--history"]).1 == firstHistory)
+        #expect(try String(contentsOf: dylib, encoding: .utf8) == "first")
+        try "second".write(to: source, atomically: true, encoding: .utf8)
+        #expect(try apply().0 == 0)
+        try "draft".write(to: source, atomically: true, encoding: .utf8)
+        #expect(try apply(["--restore", first], fail: true).0 == 42)
+        #expect(try String(contentsOf: source, encoding: .utf8) == "draft")
+        #expect(try String(contentsOf: dylib, encoding: .utf8) == "second")
+        #expect(try apply(["--restore", first]).0 == 0)
+        #expect(try String(contentsOf: source, encoding: .utf8) == "first")
+        #expect(try String(contentsOf: dylib, encoding: .utf8) == "first")
+        #expect(try apply(["--history"]).1.count == 3)
+    }
+
+    @Test
     @MainActor
     func providerConfigAndUnifiedCapabilitiesRoundtrip() async throws {
         let hostBin = resolveHostBinary()
