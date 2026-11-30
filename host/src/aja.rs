@@ -127,11 +127,9 @@ impl AjaManager {
     }
 
     pub fn spawn(&self, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
-        if self
-            .records
-            .lock()
-            .is_ok_and(|guard| guard.iter().filter(|item| item.status == "running").count() >= MAX_RUNNING_AJAS)
-        {
+        if self.records.lock().is_ok_and(|guard| {
+            guard.iter().filter(|item| item.status == "running").count() >= MAX_RUNNING_AJAS
+        }) {
             return Err(format!("后台任务已达并发上限（{MAX_RUNNING_AJAS}）"));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -179,9 +177,12 @@ impl AjaManager {
         let spawn_emit = Arc::clone(&req.emit);
         let initial_return = initial.clone();
 
-        if let Err(error) = thread::Builder::new().name(format!("aja-{id}")).spawn(move || {
-            run_worker(id, max_steps, req, cancel, records, cancels, completion_tx);
-        }) {
+        if let Err(error) = thread::Builder::new()
+            .name(format!("aja-{id}"))
+            .spawn(move || {
+                run_worker(id, max_steps, req, cancel, records, cancels, completion_tx);
+            })
+        {
             if let Ok(mut guard) = self.records.lock() {
                 guard.retain(|item| item.id != id);
             }
