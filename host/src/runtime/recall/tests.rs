@@ -762,3 +762,14 @@ fn search_replay_inherited_policy_helps_next_update() {
     }
     println!("next_updates inherited=1 identity=0 heldout_recall inherited=true identity=false");
 }
+#[test]
+fn older_dispatch_report_remains_searchable_without_qualifying_as_evidence() {
+    let journal = eja::open(":memory:").unwrap();
+    let action = journal.act(0, "dispatch", json!({})).unwrap();
+    let entry = journal
+        .finish(action.id, Outcome::Observed("older worker claim".into()))
+        .unwrap();
+    let packet = json!({"matches": [entry]});
+    assert_eq!(receipts(&packet).count(), 1);
+    assert_eq!(verified_receipts(&journal, &packet).count(), 0);
+}

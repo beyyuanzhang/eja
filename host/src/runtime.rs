@@ -9,7 +9,7 @@ use crate::llm::{
     apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
     HttpBrain, ToolCall, ToolOutput,
 };
-use crate::mcp::CapabilityStatus;
+use crate::mcp::{CapabilityStatus, DiscoveredCapability};
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::{
@@ -21,7 +21,7 @@ use eja_core::{eja, Entry, Fact, Id, Outcome, Source, Timestamp};
 use eja_memory::MemoryIndex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -107,11 +107,19 @@ pub enum HostCommand {
         command: Box<Result<HostCommand, String>>,
     },
     #[serde(skip)]
+    ClientConnected {
+        client_id: u64,
+    },
+    #[serde(skip)]
     AjaFinished,
     #[serde(skip)]
     InputClosed,
     #[serde(skip)]
     CapabilityFinished,
+    #[serde(skip)]
+    CapabilityDiscovered {
+        result: DiscoveredCapability,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +162,12 @@ pub struct HostState {
     pub wakes: Vec<WakeAlarm>,
 }
 
+struct DiscoveryJob {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
 pub struct HostRuntime {
     data_dir: TrustedDir,
     core_dir: TrustedDir,
@@ -165,6 +179,7 @@ pub struct HostRuntime {
     capabilities_bytes: Option<Vec<u8>>,
     sandbox: Sandbox,
     hands: Arc<Mutex<Hands>>,
+    discovery: Option<DiscoveryJob>,
     ajas: AjaManager,
     wake_tx: Option<Sender<Result<HostCommand, String>>>,
     next_capability_call: u64,
@@ -174,7 +189,7 @@ pub struct HostRuntime {
     oauth_rx: Receiver<OAuthEvent>,
     oauth_cancels: HashMap<String, Arc<AtomicBool>>,
     inbox: Option<Receiver<Result<HostCommand, String>>>,
-    deferred: VecDeque<Result<HostCommand, String>>,
+    input_closed: bool,
     anchor: Id,
     retry_at: Option<Instant>,
     retry_attempts: u8,
@@ -185,10 +200,6 @@ pub struct HostRuntime {
     emit_to: Option<TargetedEventSink>,
     cancel: Arc<AtomicBool>,
     shutting_down: bool,
-}
-
-fn needs_mcp_connection(capability: &CapabilityConfig) -> bool {
-    capability.enabled && capability.transport.is_mcp()
 }
 
 impl HostRuntime {
@@ -270,6 +281,7 @@ impl HostRuntime {
             capabilities_bytes,
             sandbox,
             hands: Arc::new(Mutex::new(hands)),
+            discovery: None,
             ajas: AjaManager::new(),
             wake_tx: None,
             next_capability_call: 0,
@@ -279,7 +291,7 @@ impl HostRuntime {
             oauth_rx,
             oauth_cancels: HashMap::new(),
             inbox: None,
-            deferred: VecDeque::new(),
+            input_closed: false,
             anchor,
             retry_at: None,
             retry_attempts: 0,
@@ -297,10 +309,6 @@ impl HostRuntime {
         self.emit_to = Some(sink);
     }
 
-    pub fn set_wake_sender(&mut self, tx: Sender<Result<HostCommand, String>>) {
-        self.wake_tx = Some(tx);
-    }
-
     pub fn core_dir_path(&self) -> &Path {
         self.core_dir.path()
     }
@@ -314,23 +322,19 @@ impl HostRuntime {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    pub fn connect_external_capabilities(&mut self) {
-        if self.config.capabilities.iter().any(needs_mcp_connection) {
-            if let Ok(mut hands) = self.hands.lock() {
-                hands.reload(&self.config.capabilities, false);
-            }
-            self.emit_state(None);
-        }
-    }
-
-    pub fn run(&mut self, inbox: Receiver<Result<HostCommand, String>>) -> Result<(), String> {
+    pub fn run(
+        &mut self,
+        sender: Sender<Result<HostCommand, String>>,
+        inbox: Receiver<Result<HostCommand, String>>,
+    ) -> Result<(), String> {
+        self.wake_tx = Some(sender);
         self.inbox = Some(inbox);
         self.emit_state(None);
-        self.connect_external_capabilities();
+        self.start_capability_discovery();
         self.drain_turn_commands();
         self.process_pending_turn();
         self.recall.warm(&self.eja);
-        while !self.shutting_down {
+        while !self.shutting_down && (!self.input_closed || self.discovery.is_some()) {
             if self.drain_aja_completions() && self.retry_at.is_none() {
                 self.process_pending_turn();
                 continue;
@@ -340,24 +344,20 @@ impl HostRuntime {
                 self.tick_timers()?;
                 continue;
             }
-            let command = if let Some(command) = self.deferred.pop_front() {
-                command
-            } else {
-                let inbox = self.inbox.as_ref().expect("host command inbox");
-                let received = match delay {
-                    Some(delay) => inbox.recv_timeout(delay),
-                    None => inbox
-                        .recv()
-                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                };
-                match received {
-                    Ok(command) => command,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        self.tick_timers()?;
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let inbox = self.inbox.as_ref().expect("host command inbox");
+            let received = match delay {
+                Some(delay) => inbox.recv_timeout(delay),
+                None => inbox
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            let command = match received {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.tick_timers()?;
+                    continue;
                 }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             self.handle_command(command, false);
         }
@@ -415,9 +415,7 @@ impl HostRuntime {
                     }
                 }
             }
-            Ok(HostCommand::InputClosed) if during_turn => {
-                self.deferred.push_back(Ok(HostCommand::InputClosed));
-            }
+            Ok(HostCommand::InputClosed) => self.input_closed = true,
             Ok(HostCommand::Shutdown { if_idle: true })
                 if during_turn
                     || self.ajas.with_summaries(|tasks| {
@@ -430,11 +428,20 @@ impl HostRuntime {
             {
                 reply(json!({ "event": "shutdown_blocked" }));
             }
-            Ok(HostCommand::Shutdown { .. } | HostCommand::InputClosed) => {
+            Ok(HostCommand::Shutdown { .. }) => {
                 self.shutting_down = true;
                 self.cancel.store(true, Ordering::Relaxed);
             }
+            Ok(HostCommand::ClientConnected { client_id }) => {
+                self.emit_state_to(Some(client_id), None)
+            }
             Ok(HostCommand::CapabilityFinished) => self.update_dead_capabilities(),
+            Ok(HostCommand::CapabilityDiscovered { result }) => {
+                self.finish_capability_discovery(result);
+                if !during_turn && self.retry_at.is_none() {
+                    self.process_pending_turn();
+                }
+            }
             Ok(HostCommand::AjaFinished | HostCommand::Cancel) => {}
             Ok(HostCommand::FromClient { .. }) => unreachable!("nested client command"),
             Err(err) => reply(json!({ "event": "error", "message": err })),
@@ -496,18 +503,18 @@ impl HostRuntime {
         }
         let mut recorded = false;
         for item in completions {
-            let tag = match item.status.as_str() {
-                "completed" => "完成",
-                "cancelled" => "已取消",
-                _ => "失败",
+            let (tag, outcome) = match item.status.as_str() {
+                // Observed means that dispatch delivered a report. The report itself
+                // is a model claim, so it never becomes a tool receipt.
+                "completed" => ("完成", Outcome::Observed(String::new())),
+                "cancelled" => ("已取消", Outcome::Failed("后台执行体已取消".into())),
+                _ => ("失败", Outcome::Failed("后台执行体未返回报告".into())),
             };
             let summary = item.summary.as_deref().unwrap_or_default();
-            let notice = format!("[aja #{} {tag}] {}\n{summary}", item.id, item.title);
-            let outcome = if item.status == "completed" {
-                Outcome::Observed(summary.into())
-            } else {
-                Outcome::Failed(summary.into())
-            };
+            let notice = format!(
+                "[aja #{} {tag}] {}\n执行体自述，外部行动需要工具核验。\n{summary}",
+                item.id, item.title,
+            );
             match state::record_aja_completion(&self.eja, item.id, outcome, &notice) {
                 Ok(_) => recorded = true,
                 Err(err) => self.emit_error(format!("记录后台任务结果失败: {err}")),
@@ -669,7 +676,7 @@ impl HostRuntime {
     }
 
     pub fn process_pending_turn(&mut self) {
-        while !self.shutting_down {
+        while !self.shutting_down && self.discovery.is_none() {
             match state::next_trigger(&self.eja) {
                 Ok(Some((id, source))) => {
                     let completed = self.run_turn(source != Source::Person, id);
@@ -1004,13 +1011,13 @@ impl HostRuntime {
                     match result {
                         Ok(token) => {
                             let save_res = match self.hands.lock() {
-                                Ok(mut hands) => {
-                                    hands.save_oauth_token(&id, token, &self.config.capabilities)
-                                }
+                                Ok(mut hands) => hands.save_oauth_token(&id, token),
                                 Err(_) => Err("能力池锁异常".into()),
                             };
                             if let Err(err) = save_res {
                                 self.emit_error(format!("保存 OAuth 凭证失败: {err}"));
+                            } else {
+                                self.start_capability_discovery();
                             }
                         }
                         Err(err) => {
@@ -1134,9 +1141,82 @@ impl HostRuntime {
                     hands.reload(&capabilities, force);
                 }
                 self.config.capabilities = capabilities;
+                self.start_capability_discovery();
             }
             Ok(_) => {}
             Err(err) => self.emit_error(err),
+        }
+    }
+
+    fn start_capability_discovery(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(active) = &self.discovery {
+            if self
+                .hands
+                .lock()
+                .is_ok_and(|hands| !hands.is_pending_discovery(active.generation))
+            {
+                active.cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        loop {
+            let Some(discovery) = self
+                .hands
+                .lock()
+                .ok()
+                .and_then(|hands| hands.next_discovery())
+            else {
+                return;
+            };
+            #[cfg(test)]
+            if self.wake_tx.is_none() {
+                self.apply_capability_discovery(discovery.run(&AtomicBool::default()));
+                continue;
+            }
+            let sender = self.wake_tx.as_ref().expect("host command sender").clone();
+            let generation = discovery.generation;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            match std::thread::Builder::new()
+                .name("mcp-discovery".into())
+                .spawn(move || {
+                    let result = discovery.run(&worker_cancel);
+                    let _ = sender.send(Ok(HostCommand::CapabilityDiscovered { result }));
+                }) {
+                Ok(thread) => {
+                    self.discovery = Some(DiscoveryJob {
+                        generation,
+                        cancel,
+                        thread,
+                    });
+                    return;
+                }
+                Err(error) => self.apply_capability_discovery(DiscoveredCapability::failed(
+                    generation,
+                    error.to_string(),
+                )),
+            }
+        }
+    }
+
+    fn finish_capability_discovery(&mut self, result: DiscoveredCapability) {
+        if let Some(active) = self.discovery.take() {
+            let _ = active.thread.join();
+        }
+        self.apply_capability_discovery(result);
+        self.start_capability_discovery();
+    }
+
+    fn apply_capability_discovery(&mut self, result: DiscoveredCapability) {
+        if self
+            .hands
+            .lock()
+            .is_ok_and(|mut hands| hands.complete_discovery(result))
+        {
+            self.emit_state(None);
         }
     }
 
@@ -1520,6 +1600,10 @@ impl HostRuntime {
 
     fn stop_workers(&mut self) {
         self.frontend_cancel.store(true, Ordering::Relaxed);
+        if let Some(active) = self.discovery.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            let _ = active.thread.join();
+        }
         self.ajas.stop();
         for thread in self.frontend_calls.drain(..) {
             let _ = thread.join();
@@ -2320,6 +2404,51 @@ for line in sys.stdin:
                 && event["save_id"] == "switch"
                 && event["config"]["capabilities"][1]["enabled"] == false
         }));
+    }
+
+    #[test]
+    fn background_report_is_delivered_once_without_becoming_tool_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = "未经工具验证的后台声明";
+        let brain = Arc::new(ScriptedBrain {
+            replies: Mutex::new(vec![Ok(text_reply(report))]),
+            seen_windows: Mutex::new(Vec::new()),
+        });
+        let mut host =
+            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {})).unwrap();
+        host.save_config(configured(vec![]));
+
+        let ToolOutput::Value(dispatched) = host
+            .dispatch_aja(&json!({"title": "check", "goal": "verify"}))
+            .unwrap()
+        else {
+            panic!("expected dispatch result");
+        };
+        let action = dispatched["aja_id"].as_i64().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !host.drain_aja_completions() {
+            assert!(Instant::now() < deadline, "worker did not return a report");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let journal = &host.eja;
+        let head = journal.revision().unwrap();
+        assert!(matches!(
+            journal.evidence(action).unwrap().latest.unwrap().fact,
+            Fact::Returned { outcome: Outcome::Observed(text), .. } if text.is_empty()
+        ));
+        assert!(matches!(
+            journal.read(head).unwrap().fact,
+            Fact::Noticed { source: Source::World, text }
+                if text.contains("执行体自述") && text.contains(report)
+        ));
+        assert_eq!(
+            state::next_trigger(journal).unwrap(),
+            Some((head, Source::World))
+        );
+
+        state::record_aja_completion(journal, action, Outcome::Observed("".into()), report)
+            .unwrap();
+        assert_eq!(journal.revision().unwrap(), head);
     }
 
     #[test]

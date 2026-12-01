@@ -166,7 +166,7 @@ impl AjaManager {
                         ("cancelled", "已取消", "任务已取消。".into())
                     } else {
                         match result {
-                            Ok(text) => ("completed", "已完成", text),
+                            Ok(text) => ("completed", "已返回报告", text),
                             Err(error) => ("failed", "执行失败", error),
                         }
                     };

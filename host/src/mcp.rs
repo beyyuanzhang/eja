@@ -574,7 +574,18 @@ impl ActiveConnection {
 struct ConnectedCapability {
     connection: Arc<CapabilityConnection>,
     tools: Vec<CapabilityTool>,
-    generation: u64,
+}
+
+impl ConnectedCapability {
+    fn new(connection: ActiveConnection, tools: Vec<CapabilityTool>) -> Self {
+        Self {
+            connection: Arc::new(CapabilityConnection {
+                transport: Mutex::new(Some(connection)),
+                retired: AtomicBool::new(false),
+            }),
+            tools,
+        }
+    }
 }
 
 struct CapabilityConnection {
@@ -605,6 +616,51 @@ struct CapabilityEntry {
     config: CapabilityConfig,
     oauth_code: Option<String>,
     connection: Result<Option<ConnectedCapability>, String>,
+    generation: u64,
+}
+
+impl CapabilityEntry {
+    fn needs_discovery(&self) -> bool {
+        self.config.enabled && self.config.transport.is_mcp() && matches!(self.connection, Ok(None))
+    }
+}
+
+pub struct CapabilityDiscovery {
+    pub generation: u64,
+    config: CapabilityConfig,
+    sandbox: Sandbox,
+    oauth: Arc<OAuthStore>,
+    data_dir: TrustedDir,
+}
+
+pub struct DiscoveredCapability {
+    generation: u64,
+    connection: Result<ConnectedCapability, String>,
+}
+
+impl CapabilityDiscovery {
+    pub fn run(self, cancel: &AtomicBool) -> DiscoveredCapability {
+        DiscoveredCapability {
+            generation: self.generation,
+            connection: connect_and_list(
+                &self.sandbox,
+                &self.oauth,
+                &self.config,
+                &self.data_dir,
+                Some(cancel),
+            )
+            .map(|(connection, tools)| ConnectedCapability::new(connection, tools)),
+        }
+    }
+}
+
+impl DiscoveredCapability {
+    pub fn failed(generation: u64, error: String) -> Self {
+        Self {
+            generation,
+            connection: Err(error),
+        }
+    }
 }
 
 pub struct CapabilityPool {
@@ -644,73 +700,93 @@ impl CapabilityPool {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.config.id == id) {
             entry.oauth_code = None;
             entry.connection = Ok(None);
+            entry.generation = self.next_generation;
+            self.next_generation += 1;
         }
         Ok(())
     }
 
-    pub fn register_local(&mut self, configs: &[CapabilityConfig], data_dir: &TrustedDir) {
-        self.reconcile(configs, false, false, data_dir);
-    }
-
+    #[cfg(test)]
     pub fn reload(&mut self, configs: &[CapabilityConfig], force: bool, data_dir: &TrustedDir) {
-        self.reconcile(configs, force, true, data_dir);
+        self.reconcile(configs, force, data_dir);
+        while let Some(discovery) = self.next_discovery(data_dir) {
+            self.complete_discovery(discovery.run(&AtomicBool::default()));
+        }
     }
 
-    fn reconcile(
-        &mut self,
-        configs: &[CapabilityConfig],
-        force: bool,
-        connect_mcp: bool,
-        data_dir: &TrustedDir,
-    ) {
+    pub fn reconcile(&mut self, configs: &[CapabilityConfig], force: bool, data_dir: &TrustedDir) {
         let mut previous: HashMap<_, _> = std::mem::take(&mut self.entries)
             .into_iter()
             .map(|entry| (entry.config.id.clone(), entry))
             .collect();
         previous.retain(|id, entry| {
-            if !entry.config.enabled
-                || !configs.iter().any(|config| {
+            entry.config.enabled
+                && configs.iter().any(|config| {
                     config.enabled && config.id == *id && config.transport == entry.config.transport
                 })
-            {
-                return false;
-            }
-            let connected = entry.connection.as_ref().ok().and_then(Option::as_ref);
-            if force || connected.is_some_and(|conn| !conn.connection.is_alive()) {
-                entry.connection = Ok(None);
-            }
-            true
         });
 
         for config in configs {
-            let mut entry = previous
-                .remove(&config.id)
-                .unwrap_or_else(|| CapabilityEntry {
-                    config: config.clone(),
-                    oauth_code: None,
-                    connection: Ok(None),
+            let old = previous.remove(&config.id);
+            let keep = !force
+                && old.as_ref().is_some_and(|entry| match &entry.connection {
+                    Ok(Some(active)) => active.connection.is_alive(),
+                    Ok(None) => true,
+                    Err(_) => false,
                 });
+            let mut entry = if keep {
+                old.unwrap()
+            } else {
+                // Retire the old transport before publishing its replacement.
+                let oauth_code = old.and_then(|entry| entry.oauth_code);
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                let connection = if config.enabled && !config.transport.is_mcp() {
+                    connect_and_list(&self.sandbox, &self.oauth, config, data_dir, None).map(
+                        |(connection, tools)| Some(ConnectedCapability::new(connection, tools)),
+                    )
+                } else {
+                    Ok(None)
+                };
+                CapabilityEntry {
+                    config: config.clone(),
+                    oauth_code,
+                    connection,
+                    generation,
+                }
+            };
             entry.config.clone_from(config);
-            if config.enabled
-                && (connect_mcp || !config.transport.is_mcp())
-                && !matches!(entry.connection, Ok(Some(_)))
-            {
-                entry.connection = connect_and_list(&self.sandbox, &self.oauth, config, data_dir)
-                    .map(|(connection, tools)| {
-                        let generation = self.next_generation;
-                        self.next_generation += 1;
-                        Some(ConnectedCapability {
-                            connection: Arc::new(CapabilityConnection {
-                                transport: Mutex::new(Some(connection)),
-                                retired: AtomicBool::new(false),
-                            }),
-                            tools,
-                            generation,
-                        })
-                    });
-            }
             self.entries.push(entry);
         }
+    }
+
+    pub fn next_discovery(&self, data_dir: &TrustedDir) -> Option<CapabilityDiscovery> {
+        let entry = self.entries.iter().find(|entry| entry.needs_discovery())?;
+        Some(CapabilityDiscovery {
+            generation: entry.generation,
+            config: entry.config.clone(),
+            sandbox: self.sandbox.clone(),
+            oauth: Arc::clone(&self.oauth),
+            data_dir: data_dir.clone(),
+        })
+    }
+
+    pub fn is_pending_discovery(&self, generation: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.generation == generation && entry.needs_discovery())
+    }
+
+    pub fn complete_discovery(&mut self, discovery: DiscoveredCapability) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.generation == discovery.generation && entry.needs_discovery())
+        else {
+            return false;
+        };
+        entry.connection = discovery.connection.map(Some);
+        true
     }
 
     pub fn disconnect_dead(&mut self) -> bool {
@@ -756,8 +832,8 @@ impl CapabilityPool {
     pub fn tools(&self) -> impl Iterator<Item = (&CapabilityTool, u64)> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.connection.as_ref().ok()?.as_ref())
-            .flat_map(|active| active.tools.iter().map(|tool| (tool, active.generation)))
+            .filter_map(|entry| Some((entry, entry.connection.as_ref().ok()?.as_ref()?)))
+            .flat_map(|(entry, active)| active.tools.iter().map(|tool| (tool, entry.generation)))
     }
 
     pub fn prepare_generation(
@@ -771,7 +847,7 @@ impl CapabilityPool {
                 .tools
                 .iter()
                 .find(|tool| tool.capability == capability)?;
-            if generation.is_some_and(|generation| generation != active.generation) {
+            if generation.is_some_and(|generation| generation != entry.generation) {
                 return None;
             }
             Some(CapabilityCall {
@@ -948,6 +1024,7 @@ fn connect_and_list(
     oauth: &OAuthStore,
     cfg: &CapabilityConfig,
     data_dir: &TrustedDir,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(ActiveConnection, Vec<CapabilityTool>), String> {
     let mut conn = match &cfg.transport {
         CapabilityTransport::Builtin => {
@@ -1012,8 +1089,13 @@ fn connect_and_list(
             ActiveConnection::Http(http)
         }
     };
-    let tools = match list_tools(&mut conn, cfg) {
-        Err(err) if conn.refresh_http_auth(cfg, oauth, &err) => list_tools(&mut conn, cfg)?,
+    let tools = match list_tools(&mut conn, cfg, cancel) {
+        Err(err)
+            if !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                && conn.refresh_http_auth(cfg, oauth, &err) =>
+        {
+            list_tools(&mut conn, cfg, cancel)?
+        }
         tools => tools?,
     };
     Ok((conn, tools))
@@ -1022,6 +1104,7 @@ fn connect_and_list(
 fn list_tools(
     conn: &mut ActiveConnection,
     cfg: &CapabilityConfig,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<CapabilityTool>, String> {
     let id = route_component(&cfg.id);
     let mut names = HashSet::new();
@@ -1035,7 +1118,7 @@ fn list_tools(
             return Err("MCP 工具列表请求超时".into());
         }
         let result = conn
-            .request("tools/list", params, None, timeout, None)
+            .request("tools/list", params, None, timeout, cancel)
             .map_err(RequestError::into_message)?;
         if result["resultType"] != "complete" {
             return Err("MCP 工具列表缺少完整结果".into());
@@ -1218,6 +1301,7 @@ mod tests {
         pool.entries.push(CapabilityEntry {
             config: config.clone(),
             oauth_code: None,
+            generation: 1,
             connection: Ok(Some(ConnectedCapability {
                 connection: Arc::clone(&connection),
                 tools: vec![CapabilityTool {
@@ -1227,7 +1311,6 @@ mod tests {
                     capability: "cap.test.test".into(),
                     http_header_params: Vec::new(),
                 }],
-                generation: 1,
             })),
         });
         let prepared = pool.prepare_generation("cap.test.test", None).unwrap();
@@ -1245,6 +1328,37 @@ mod tests {
             Outcome::Failed(message) if message.contains("关闭或变更")
         ));
         assert!(connection.transport.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn discovery_from_a_replaced_configuration_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = TrustedDir::open(dir.path()).unwrap();
+        let mut pool = CapabilityPool::new(Sandbox::new(dir.path()).unwrap());
+        let config = |url: &str| CapabilityConfig {
+            id: "remote".into(),
+            name: "Remote".into(),
+            enabled: true,
+            transport: CapabilityTransport::Http {
+                url: url.into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let previous = "http://localhost:1";
+        pool.reconcile(&[config(previous)], false, &data);
+        let obsolete = pool.next_discovery(&data).unwrap().generation;
+        pool.reconcile(&[config("http://localhost:2")], false, &data);
+        let current = pool.next_discovery(&data).unwrap().generation;
+        assert_ne!(obsolete, current);
+        assert!(!pool.complete_discovery(DiscoveredCapability {
+            generation: obsolete,
+            connection: Ok(ConnectedCapability::new(
+                ActiveConnection::Http(HttpConnection::new(previous, &BTreeMap::new())),
+                vec![],
+            )),
+        }));
+        assert!(!pool.statuses()[0].connected);
+        assert!(pool.is_pending_discovery(current));
     }
 
     #[test]

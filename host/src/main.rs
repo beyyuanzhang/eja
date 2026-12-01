@@ -108,17 +108,16 @@ fn main() -> std::process::ExitCode {
         };
         runtime.set_targeted_sink(hub.targeted_sink());
         let (tx, rx) = mpsc::channel();
-        runtime.set_wake_sender(tx.clone());
         let cancel = runtime.cancel_handle();
         let sock_path = runtime.core_dir_path().join("host.sock");
-        let _sock_guard = match hub.serve(&sock_path, tx, cancel) {
+        let _sock_guard = match hub.serve(&sock_path, tx.clone(), cancel) {
             Ok(guard) => guard,
             Err(err) => {
                 eprintln!("eja-host daemon socket 失败: {err}");
                 std::process::exit(1);
             }
         };
-        if let Err(err) = runtime.run(rx) {
+        if let Err(err) = runtime.run(tx, rx) {
             runtime.emit_error(&err);
             eprintln!("eja-host daemon 运行失败: {err}");
             return std::process::ExitCode::FAILURE;
@@ -136,10 +135,10 @@ fn main() -> std::process::ExitCode {
         }
     };
     let (tx, rx) = mpsc::channel();
-    runtime.set_wake_sender(tx.clone());
     let cancel = runtime.cancel_handle();
-    thread::spawn(move || read_commands(io::stdin().lock(), &tx, &cancel, None));
-    if let Err(err) = runtime.run(rx) {
+    let input_tx = tx.clone();
+    thread::spawn(move || read_commands(io::stdin().lock(), &input_tx, &cancel, None));
+    if let Err(err) = runtime.run(tx, rx) {
         runtime.emit_error(err);
     }
     std::process::ExitCode::SUCCESS

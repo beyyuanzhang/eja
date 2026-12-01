@@ -96,6 +96,16 @@ pub fn record_aja_completion(eja: &eja, action: Id, outcome: Outcome, text: &str
 }
 
 fn finish_aja(tx: &Tx<'_>, action: Id, outcome: Outcome, text: &str) -> Result<()> {
+    let evidence = tx.evidence(action)?;
+    if !matches!(evidence.entry.fact, Fact::Acted { ref capability, .. } if capability == "dispatch")
+    {
+        return Err(Error::Invalid(
+            "后台任务结果需要对应的 dispatch 行动".into(),
+        ));
+    }
+    if evidence.latest.is_some() {
+        return Ok(());
+    }
     tx.finish(action, outcome)?;
     let id = tx.notice(Source::World, text)?;
     tx.set_meta(&format!("aja.done.{id}"), "1")

@@ -78,8 +78,8 @@ struct Case {
 }
 
 impl Case {
-    fn covered_by(&self, packet: &Value) -> bool {
-        let seen: BTreeSet<_> = receipts(packet).collect();
+    fn covered_by(&self, eja: &eja, packet: &Value) -> bool {
+        let seen: BTreeSet<_> = verified_receipts(eja, packet).collect();
         seen.contains(&self.witness) && self.retained.is_subset(&seen)
     }
 }
@@ -171,6 +171,17 @@ fn found(result: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|hit| [hit, &hit["latest"]])
 }
 
+fn verified_receipts<'a>(eja: &'a eja, result: &'a Value) -> impl Iterator<Item = Id> + 'a {
+    found(result).filter_map(move |entry| {
+        let id = receipt_id(entry)?;
+        // Older journals also contain worker reports marked as observed dispatches.
+        let action = eja.read(entry["fact"]["action"].as_i64()?).ok()?;
+        matches!(action.fact, Fact::Acted { capability, .. } if capability != "dispatch")
+            .then_some(id)
+    })
+}
+
+#[cfg(test)]
 fn receipts(result: &Value) -> impl Iterator<Item = Id> + '_ {
     found(result).filter_map(receipt_id)
 }
@@ -227,7 +238,7 @@ impl Recall {
                 seen: found(&result)
                     .filter_map(|entry| entry["id"].as_i64())
                     .collect(),
-                receipts: receipts(&result).collect(),
+                receipts: verified_receipts(eja, &result).collect(),
             });
         }
         Ok(result)
@@ -307,8 +318,9 @@ impl Recall {
             return Ok(original);
         }
         let learned = self.pack_search(eja, query, cue, through, provider, budget)?;
+        let learned_receipts: BTreeSet<_> = verified_receipts(eja, &learned).collect();
         if found(&learned).next().is_some()
-            && receipts(&original).all(|id| receipts(&learned).any(|learned_id| learned_id == id))
+            && verified_receipts(eja, &original).all(|id| learned_receipts.contains(&id))
         {
             return Ok(learned);
         }
@@ -367,7 +379,7 @@ impl Recall {
                 &prior.provider,
                 prior.budget,
             )?;
-            if prior.covered_by(&replay) && self.reaches(eja, query, &cue, &case)? {
+            if prior.covered_by(eja, &replay) && self.reaches(eja, query, &cue, &case)? {
                 return eja.transaction(|tx| {
                     if tx.get_meta(&key)? != stored {
                         return Ok(());
@@ -444,6 +456,6 @@ impl Recall {
         // The delivered first packet already preserves every original-query receipt.
         let packet =
             self.pack_search(eja, query, cue, case.through, &case.provider, case.budget)?;
-        Ok(case.covered_by(&packet))
+        Ok(case.covered_by(eja, &packet))
     }
 }

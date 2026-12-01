@@ -1,5 +1,7 @@
 use crate::config::CapabilityConfig;
-use crate::mcp::{CapabilityCall, CapabilityPool, CapabilityStatus};
+use crate::mcp::{
+    CapabilityCall, CapabilityDiscovery, CapabilityPool, CapabilityStatus, DiscoveredCapability,
+};
 use crate::oauth::OAuthToken;
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::watch::{self, WakeAlarm, WakeGuard};
@@ -47,7 +49,7 @@ impl Hands {
         capabilities: &[CapabilityConfig],
     ) -> Self {
         let mut pool = CapabilityPool::with_core_dir(sandbox, core_dir);
-        pool.register_local(capabilities, &data_dir);
+        pool.reconcile(capabilities, false, &data_dir);
         Self {
             data_dir,
             capabilities: pool,
@@ -56,7 +58,19 @@ impl Hands {
 
     pub fn reload(&mut self, capabilities: &[CapabilityConfig], force: bool) {
         self.capabilities
-            .reload(capabilities, force, &self.data_dir);
+            .reconcile(capabilities, force, &self.data_dir);
+    }
+
+    pub fn next_discovery(&self) -> Option<CapabilityDiscovery> {
+        self.capabilities.next_discovery(&self.data_dir)
+    }
+
+    pub fn is_pending_discovery(&self, generation: u64) -> bool {
+        self.capabilities.is_pending_discovery(generation)
+    }
+
+    pub fn complete_discovery(&mut self, discovery: DiscoveredCapability) -> bool {
+        self.capabilities.complete_discovery(discovery)
     }
 
     pub fn disconnect_dead(&mut self) -> bool {
@@ -67,16 +81,8 @@ impl Hands {
         self.capabilities.set_oauth_code(id, code);
     }
 
-    pub fn save_oauth_token(
-        &mut self,
-        id: &str,
-        token: OAuthToken,
-        capabilities: &[CapabilityConfig],
-    ) -> Result<(), String> {
-        self.capabilities.save_oauth_token(id, token)?;
-        self.capabilities
-            .reload(capabilities, false, &self.data_dir);
-        Ok(())
+    pub fn save_oauth_token(&mut self, id: &str, token: OAuthToken) -> Result<(), String> {
+        self.capabilities.save_oauth_token(id, token)
     }
 
     pub fn capability_statuses(&self) -> Vec<CapabilityStatus> {

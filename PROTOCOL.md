@@ -17,7 +17,7 @@ eja-host --daemon --data-dir "<data_dir>"
 - 内核目录保存 `subject.db`、`config.json`、HTTP MCP OAuth 凭证 `oauth.json`、单实例锁 `host.lock`（以及启用语义编码器时按需生成的衍生缓存 `memory.db`）。macOS Seatbelt 限制 Shell、exec 插件和 stdio MCP 进程访问该目录。
 - `subject.db` 保存主体事实日志与宿主元数据。用户消息、普通唤醒与守望命中均按事实 ID 处理。命中时，宿主原子地写入世界观察并排入主动回合。回复与回合进度原子结算。
 - 宿主在恢复时按照已保存的回合游标继续处理，将中断的执行记为未知。主体只接受 v4 日志格式。语义缓存会校验编码器与日志，失效时重建。
-- `dispatch({title, goal, context?, max_steps?})` 派发独立后台任务，最多同时运行四个。任务 ID 对应派发动作的事实 ID。任务结算时，宿主把文字回执和触发主动回合的世界观察一起写入日志。宿主异常退出后，未结算任务在恢复时记为未知，由主对话获知中断。
+- `dispatch({title, goal, context?, max_steps?})` 派发独立后台任务，最多同时运行四个。任务 ID 对应派发动作的事实 ID。任务结算时，派发回执只表示报告是否送达，执行体的自述报告单独触发主动回合。外部行动是否成功由工具核验。宿主异常退出后，未结算任务在恢复时记为未知，由主对话获知中断。
 - 模型默认看到的是历史工具动作与回执的简要事实。参数和原文仍可通过 `read` 读取。同一未完成回合在重试或重启后沿用首次处理的日志起点，按当前窗口预算保留本轮回执详情。
 - 宿主通过同一个网关向模型和前端提供能力。宿主使用固定目录句柄读写 `capabilities.json` 和 `outputs/`，并在创建能力数据目录时拒绝沿路径跟随符号链接。能力数据目录是存储约定，进程访问范围由 OS 沙箱决定。关闭能力后，宿主在下一次执行前作废旧工具定义并拒绝该能力的新调用。前端自行决定交互方式，并通过宿主协议调用能力。
 - macOS 的 `promote_tool({name, file, equals?, contains?, not_equals?})` 注册有固定名称的本地检查（至少提供 `equals`、`contains`、`not_equals` 之一）。规则按不可变名称独立持久保存，复用同名规则需要参数一致。宿主只读数据目录直属的普通文件，最多读取 4096 字节的 UTF-8 文本，忽略末尾换行后校验所有给定谓词。
@@ -33,7 +33,7 @@ eja-host --daemon --data-dir "<data_dir>"
 
 `exec` 插件可直接向 `stdout` 输出图像，MCP 服务可通过 `image` 内容块返回图像。JPEG、PNG、GIF 和 WebP 共用模型图像接口。图像只发给收到该工具回执的下一步模型请求。主体日志只保存文字回执，模型请求会用 `images_omitted` 表明超出窗口而省略的图像数。
 
-`stdio` 和 Streamable HTTP MCP 服务须支持 `2026-07-28`。同一 MCP 连接同时处理一个调用。连接繁忙时，新的调用会立即返回失败，其它连接和对话可继续。OpenAI 和 Anthropic 官方端点的提示缓存参数由 Provider 适配器设置。
+`stdio` 和 Streamable HTTP MCP 服务须支持 `2026-07-28`。发现工具在后台进行，连接结果会推送状态快照。连接期间仍可读历史和调用已连接的能力。同一 MCP 连接同时处理一个调用。连接繁忙时，新的调用会立即返回失败。OpenAI 和 Anthropic 官方端点的提示缓存参数由 Provider 适配器设置。
 
 前端与 `eja-host` 使用协议 v3。macOS 安装包校验宿主版本，发现旧守护进程时等其空闲后切换到包内宿主。
 
@@ -46,7 +46,7 @@ eja-host --daemon --data-dir "<data_dir>"
 - 测试 Provider `{"cmd":"test_provider","id":"openai","provider":{...},"model":"gpt-4o"}`。密钥复用规则与保存配置一致。
 - 获取模型列表 `{"cmd":"list_models","id":"请求标识","provider":{...}}`。由宿主按当前数据目录和 Provider 配置请求。
 - 发起 HTTP 能力 OAuth 授权 `{"cmd":"oauth_capability","id":"github"}`
-- 立即重载能力 `{"cmd":"reload_capabilities"}`
+- 重载能力 `{"cmd":"reload_capabilities"}`。宿主应用配置并在后台发现工具，完成后推送新的连接状态。
 - 调用能力 `{"cmd":"call_capability","id":"请求标识","capability":"cap.example","input":{...}}`。前端与模型共用宿主同一能力门禁与执行器；不写入主体事实日志，能力关闭时返回失败。
 - 加载更早历史 `{"cmd":"history","before":120,"limit":80}`。返回 ID 小于 `before` 的至多 `limit` 条流条目，`limit` 默认 80、上限 200。
 - 取消定时唤醒 `{"cmd":"dismiss_wake","id":"w-1"}`。宿主删除该唤醒并记录一条 `world` 通知，不触发回合，随后推送状态快照。
@@ -58,7 +58,7 @@ eja-host --daemon --data-dir "<data_dir>"
 
 历史分页、配置保存回执、Provider 测试与模型列表、能力调用结果发送给发起请求的客户端。普通状态快照和任务进度向已同步的客户端广播。
 
-- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.12","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...],"ajas":[...]}`
+- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.14","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...],"ajas":[...]}`
   `config.providers[].api_key` 始终为空字符串，`has_api_key` 表示是否已保存密钥。工具事件可附带 `outcome_status`、原始回执 ID `receipt_id` 与 `truncated`，这些字段由事实日志生成。`wakes[]` 可附带 `guard`，其中 `checker` 为规则名，`remaining` 为剩余检查次数。
 - 历史分页 `{"event":"history","items":[...],"more":true}`。`items` 与 `stream` 条目格式相同，`more` 表示是否还有更早的日志。
 - 回合内活动 `{"event":"activity","status_detail":"执行 Shell"}`。回合开始和结束仍发送状态快照。

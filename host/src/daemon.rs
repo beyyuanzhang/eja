@@ -19,6 +19,8 @@ const CLIENT_QUEUE_CAPACITY: usize = 64;
 struct Client {
     events: SyncSender<Arc<str>>,
     stream: UnixStream,
+    // The first state is projected by the host. Later events follow it in queue order.
+    ready: bool,
 }
 
 impl Drop for Client {
@@ -38,21 +40,14 @@ impl Drop for SocketGuard {
 }
 
 pub struct DaemonHub {
-    connections: Mutex<Connections>,
+    clients: Mutex<HashMap<u64, Client>>,
     next_id: AtomicU64,
-}
-
-#[derive(Default)]
-struct Connections {
-    clients: HashMap<u64, Client>,
-    // Replay the latest shared snapshot before the new connection receives live events.
-    state: Option<Arc<str>>,
 }
 
 impl DaemonHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            connections: Mutex::default(),
+            clients: Mutex::default(),
             next_id: AtomicU64::new(1),
         })
     }
@@ -69,31 +64,31 @@ impl DaemonHub {
 
     pub fn broadcast(&self, value: &Value) {
         let line: Arc<str> = format!("{value}\n").into();
-        if let Ok(mut connections) = self.connections.lock() {
-            if value["event"] == "state" {
-                connections.state = Some(Arc::clone(&line));
-            }
-            if connections.state.is_some() {
-                connections
-                    .clients
-                    .retain(|_, client| client.events.try_send(Arc::clone(&line)).is_ok());
-            }
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.retain(|_, client| {
+                !client.ready || client.events.try_send(Arc::clone(&line)).is_ok()
+            });
         }
     }
 
     pub fn send_to(&self, client_id: u64, value: &Value) {
-        if let Ok(mut connections) = self.connections.lock() {
-            if let Some(client) = connections.clients.get(&client_id) {
-                if client.events.try_send(format!("{value}\n").into()).is_err() {
-                    connections.clients.remove(&client_id);
+        if let Ok(mut clients) = self.clients.lock() {
+            if let Some(client) = clients.get_mut(&client_id) {
+                if !client.ready && value["event"] != "state" {
+                    return;
+                }
+                if client.events.try_send(format!("{value}\n").into()).is_ok() {
+                    client.ready = true;
+                } else {
+                    clients.remove(&client_id);
                 }
             }
         }
     }
 
     fn remove_client(&self, client_id: u64) {
-        if let Ok(mut connections) = self.connections.lock() {
-            connections.clients.remove(&client_id);
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.remove(&client_id);
         }
     }
 
@@ -135,13 +130,22 @@ impl DaemonHub {
                 };
                 let client_id = hub.next_id.fetch_add(1, Ordering::Relaxed);
                 let (events, pending) = mpsc::sync_channel::<Arc<str>>(CLIENT_QUEUE_CAPACITY);
-                if let Ok(mut connections) = hub.connections.lock() {
-                    if let Some(state) = &connections.state {
-                        let _ = events.try_send(Arc::clone(state));
-                    }
-                    connections
-                        .clients
-                        .insert(client_id, Client { events, stream });
+                if let Ok(mut clients) = hub.clients.lock() {
+                    clients.insert(
+                        client_id,
+                        Client {
+                            events,
+                            stream,
+                            ready: false,
+                        },
+                    );
+                }
+                if tx
+                    .send(Ok(HostCommand::ClientConnected { client_id }))
+                    .is_err()
+                {
+                    hub.remove_client(client_id);
+                    break;
                 }
                 let writer_hub = Arc::clone(&hub);
                 thread::spawn(move || {
@@ -187,26 +191,46 @@ mod tests {
     #[test]
     fn new_frontend_can_sync_and_read_history_during_model_io() {
         use crate::config::ProviderConfig;
-        use crate::llm::{Brain, ModelReply};
+        use crate::llm::{Brain, ModelReply, ToolCall};
         use crate::tool::ToolSpec;
-        use std::sync::mpsc::Receiver;
+        use serde_json::json;
+        use std::time::Instant;
 
-        struct StalledModel(Sender<()>, Mutex<Receiver<()>>);
+        struct StalledModel {
+            dispatched: AtomicBool,
+            entered: Sender<bool>,
+            release: Arc<AtomicBool>,
+        }
         impl Brain for StalledModel {
             fn complete(
                 &self,
                 _: &ProviderConfig,
                 _: &str,
-                _: &str,
+                system: &str,
                 _: &[Value],
                 _: &[ToolSpec],
             ) -> Result<ModelReply, String> {
-                self.0.send(()).unwrap();
-                self.1
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(|err| err.to_string())?;
+                let worker = system.starts_with("你是 eja 派出的后台执行体");
+                if !worker && !self.dispatched.swap(true, Ordering::Relaxed) {
+                    let args = json!({"title":"background", "goal":"verify progress"});
+                    return Ok(ModelReply {
+                        text: String::new(),
+                        message: json!({"role":"assistant", "content":null, "tool_calls":[{
+                            "id":"dispatch-1", "type":"function",
+                            "function":{"name":"dispatch", "arguments":args.to_string()}
+                        }]}),
+                        calls: vec![ToolCall {
+                            id: "dispatch-1".into(),
+                            name: "dispatch".into(),
+                            args,
+                        }],
+                    });
+                }
+                let _ = self.entered.send(worker);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !self.release.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 Ok(ModelReply {
                     text: "done".into(),
                     message: Value::Null,
@@ -222,17 +246,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let hub = DaemonHub::new();
         let (started, entered) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let brain = Arc::new(StalledModel(started, Mutex::new(blocked)));
+        let release = Arc::new(AtomicBool::new(false));
+        let brain = Arc::new(StalledModel {
+            dispatched: AtomicBool::new(false),
+            entered: started,
+            release: Arc::clone(&release),
+        });
         let mut runtime =
             HostRuntime::open_with_brain(tmp.path().join("data"), brain, hub.event_sink()).unwrap();
         runtime.set_targeted_sink(hub.targeted_sink());
         let path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
-        let guard = hub.serve(&path, tx, runtime.cancel_handle()).unwrap();
+        let guard = hub
+            .serve(&path, tx.clone(), runtime.cancel_handle())
+            .unwrap();
         let runner = thread::spawn(move || {
             let _guard = guard;
-            runtime.run(rx).unwrap();
+            runtime.run(tx, rx).unwrap();
         });
         let mut first = UnixStream::connect(&path).unwrap();
         first
@@ -254,19 +284,85 @@ mod tests {
         assert_eq!(read_json_line(&mut initial)["configured"], true);
         assert_eq!(read_json_line(&mut initial)["save_id"], "setup");
         writeln!(first, "{{\"cmd\":\"send\",\"text\":\"test\"}}").unwrap();
-        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first_worker = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(
+            first_worker,
+            entered.recv_timeout(Duration::from_secs(2)).unwrap()
+        );
 
         let mut second = UnixStream::connect(&path).unwrap();
         second
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut events = BufReader::new(second.try_clone().unwrap());
-        assert_eq!(read_json_line(&mut events)["status"], "thinking");
+        let state = read_json_line(&mut events);
+        assert_eq!(state["status"], "thinking");
+        assert_eq!(state["ajas"][0]["step"], 1);
         writeln!(second, "{{\"cmd\":\"history\",\"before\":1}}").unwrap();
         assert_eq!(read_json_line(&mut events)["event"], "history");
-        release.send(()).unwrap();
+        release.store(true, Ordering::Relaxed);
         writeln!(second, "{{\"cmd\":\"shutdown\"}}").unwrap();
         runner.join().unwrap();
+    }
+
+    #[test]
+    fn slow_mcp_discovery_keeps_history_available() {
+        use serde_json::json;
+        use std::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = DaemonHub::new();
+        let mut runtime = HostRuntime::open(tmp.path().join("data"), hub.event_sink()).unwrap();
+        runtime.set_targeted_sink(hub.targeted_sink());
+        let path = runtime.core_dir_path().join("host.sock");
+        let (tx, rx) = mpsc::channel();
+        let guard = hub
+            .serve(&path, tx.clone(), runtime.cancel_handle())
+            .unwrap();
+        let runner = thread::spawn(move || {
+            let _guard = guard;
+            runtime.run(tx, rx).unwrap();
+        });
+        let connect = || {
+            let stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_eq!(read_json_line(&mut reader)["event"], "state");
+            reader
+        };
+        let mut first = connect();
+        let mut second = connect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            accepted_tx.send(listener.accept().unwrap().0).unwrap();
+        });
+        let command = json!({"cmd":"save_config", "id":"slow", "config":{"capabilities":[{
+            "id":"slow", "name":"Slow", "enabled":true, "transport":{"type":"http", "url":url}
+        }]}});
+        writeln!(first.get_mut(), "{command}").unwrap();
+        let mut remote = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            read_json_line(&mut first)["capability_statuses"][1]["connected"],
+            false
+        );
+        assert_eq!(read_json_line(&mut first)["save_id"], "slow");
+        assert_eq!(read_json_line(&mut second)["event"], "state");
+        writeln!(second.get_mut(), "{{\"cmd\":\"history\",\"before\":1}}").unwrap();
+        assert_eq!(read_json_line(&mut second)["event"], "history");
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","tools":[]}}"#;
+        write!(remote, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        assert_eq!(
+            read_json_line(&mut second)["capability_statuses"][1]["connected"],
+            true
+        );
+        writeln!(second.get_mut(), "{{\"cmd\":\"shutdown\"}}").unwrap();
+        runner.join().unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -276,13 +372,13 @@ mod tests {
         let (fast, _fast_peer) = UnixStream::pair().unwrap();
         let (slow_events, _pending_slow) = mpsc::sync_channel(1);
         let (fast_events, pending_fast) = mpsc::sync_channel(2);
-        hub.broadcast(&serde_json::json!({"event": "state"}));
-        hub.connections.lock().unwrap().clients.extend([
+        hub.clients.lock().unwrap().extend([
             (
                 1,
                 Client {
                     events: slow_events,
                     stream: slow,
+                    ready: true,
                 },
             ),
             (
@@ -290,12 +386,13 @@ mod tests {
                 Client {
                     events: fast_events,
                     stream: fast,
+                    ready: true,
                 },
             ),
         ]);
         hub.broadcast(&serde_json::json!({"event": "first"}));
         hub.broadcast(&serde_json::json!({"event": "second"}));
-        assert!(!hub.connections.lock().unwrap().clients.contains_key(&1));
+        assert!(!hub.clients.lock().unwrap().contains_key(&1));
         assert!(pending_fast.recv().unwrap().contains("first"));
         assert!(pending_fast.recv().unwrap().contains("second"));
     }
@@ -310,11 +407,11 @@ mod tests {
         let sock_path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
         let cancel = runtime.cancel_handle();
-        let guard = hub.serve(&sock_path, tx, cancel).unwrap();
+        let guard = hub.serve(&sock_path, tx.clone(), cancel).unwrap();
 
         let runner = thread::spawn(move || {
             let _guard = guard;
-            runtime.run(rx).unwrap();
+            runtime.run(tx, rx).unwrap();
         });
 
         let mut c1 = UnixStream::connect(&sock_path).unwrap();
