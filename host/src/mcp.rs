@@ -552,7 +552,11 @@ impl ActiveConnection {
         if !is_auth_error(error) || has_authorization_header(headers) {
             return false;
         }
-        let Some(token) = oauth.refresh(&cfg.id, &http.url) else {
+        let rejected = http
+            .headers
+            .get("Authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let Some(token) = oauth.refresh(&cfg.id, &http.url, rejected) else {
             return false;
         };
         http.set_bearer_token(&token);

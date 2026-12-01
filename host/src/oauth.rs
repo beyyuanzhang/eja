@@ -48,6 +48,7 @@ impl OAuthToken {
 pub struct OAuthStore {
     core_dir: Option<TrustedDir>,
     tokens: Mutex<BTreeMap<String, OAuthToken>>,
+    refresh_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl OAuthStore {
@@ -60,6 +61,7 @@ impl OAuthStore {
         Self {
             core_dir,
             tokens: Mutex::new(tokens),
+            refresh_locks: Mutex::default(),
         }
     }
 
@@ -69,25 +71,37 @@ impl OAuthStore {
             return None;
         }
         if token.is_expired(now_unix()) {
-            if let Some(refreshed) = self.refresh(id, url) {
+            if let Some(refreshed) = self.refresh(id, url, Some(&token.access_token)) {
                 return Some(refreshed);
             }
         }
         Some(token.access_token)
     }
 
-    pub fn refresh(&self, id: &str, url: &str) -> Option<String> {
+    pub fn refresh(&self, id: &str, url: &str, rejected: Option<&str>) -> Option<String> {
+        let gate = Arc::clone(
+            self.refresh_locks
+                .lock()
+                .ok()?
+                .entry(id.into())
+                .or_default(),
+        );
+        let _refreshing = gate.lock().ok()?;
         let current = self.tokens.lock().ok()?.get(id)?.clone();
         if !current.matches_url(url) {
             return None;
         }
-        let updated = refresh_oauth_token(&current).ok()?;
-        let access = updated.access_token.clone();
+        if rejected != Some(current.access_token.as_str()) {
+            return Some(current.access_token);
+        }
+        let updated = refresh_oauth_token(&current);
         let mut tokens = self.tokens.lock().ok()?;
         let saved = tokens.get(id)?;
         if saved != &current {
             return saved.matches_url(url).then(|| saved.access_token.clone());
         }
+        let updated = updated.ok()?;
+        let access = updated.access_token.clone();
         self.save_locked(&mut tokens, id, updated).ok()?;
         Some(access)
     }
@@ -1003,6 +1017,61 @@ mod tests {
         assert!(reloaded
             .access_token("notion", "https://evil.example.com/mcp")
             .is_none());
+    }
+
+    #[test]
+    fn concurrent_rejections_reuse_one_rotated_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/mcp");
+        listener.set_nonblocking(true).unwrap();
+        let done = AtomicBool::new(false);
+        let store = OAuthStore::load(None);
+        store
+            .save(
+                "test",
+                OAuthToken {
+                    url: url.clone(),
+                    access_token: "old".into(),
+                    refresh_token: Some("rotate-once".into()),
+                    token_endpoint: Some(format!("{base}/token")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut requests = 0;
+                while !done.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            let mut request = [0; 1024];
+                            assert!(stream.read(&mut request).unwrap() > 0);
+                            requests += 1;
+                            thread::sleep(Duration::from_millis(30));
+                            let body = r#"{"access_token":"new","refresh_token":"next"}"#;
+                            write!(stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len(),
+                            ).unwrap();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+                requests
+            });
+            let first = scope.spawn(|| store.refresh("test", &url, Some("old")));
+            let second = scope.spawn(|| store.refresh("test", &url, Some("old")));
+            let tokens = [first.join().unwrap(), second.join().unwrap()];
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(server.join().unwrap(), 1);
+            assert!(tokens.iter().all(|token| token.as_deref() == Some("new")));
+        });
     }
 
     #[test]
