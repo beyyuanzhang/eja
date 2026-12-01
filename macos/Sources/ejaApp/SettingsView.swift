@@ -199,6 +199,13 @@ final class SettingsDraft: ObservableObject {
         providers[index].hasApiKey = false
     }
 
+    func saveKey(_ input: String, for provider: ProviderConfigDTO) {
+        guard let index = providers.firstIndex(where: { $0.id == provider.id }),
+              providers[index].kind == provider.kind, providers[index].baseUrl == provider.baseUrl else { return }
+        providers[index].apiKey = input
+        flushSave()
+    }
+
     func addCapability() {
         var uniqueId = "cap-\(capabilities.count + 1)"
         var n = capabilities.count + 2
@@ -651,8 +658,6 @@ struct SettingsView: View {
             get: { draft.providers.indices.contains(index) ? draft.providers[index].baseUrl : "" },
             set: { draft.changeEndpoint(index, field: \.baseUrl, to: $0) }
         )
-        let keyBinding = providerBinding(index, \.apiKey, "")
-
         return VStack(spacing: 6) {
             HStack(spacing: 6) {
                 field("URL", text: urlBinding)
@@ -668,15 +673,12 @@ struct SettingsView: View {
                 .fixedSize()
             }
 
-            SecureField("", text: keyBinding, prompt: Text(provider.hasApiKey ? "密钥 ••••" : "密钥").foregroundStyle(ejaTheme.inkMuted))
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(ejaTheme.ink)
-                .textFieldStyle(.plain)
-                .onSubmit {
-                    draft.flushSave()
-                    draft.fetchModels(for: provider.id)
-                }
-                .modifier(CardField())
+            ProviderKeyField(hasSavedKey: provider.hasApiKey) { key in
+                draft.saveKey(key, for: provider)
+            } onSubmit: {
+                draft.fetchModels(for: provider.id)
+            }
+            .id([provider.id, provider.kind, provider.baseUrl])
         }
     }
 
@@ -1134,6 +1136,41 @@ struct FlowLayout: Layout {
             rowHeight = max(rowHeight, size.height)
             x += size.width + spacing
         }
+    }
+}
+
+private struct ProviderKeyField: View {
+    private final class KeyInput: ObservableObject {
+        @Published var text = ""
+    }
+
+    let hasSavedKey: Bool
+    let save: (String) -> Void
+    let onSubmit: () -> Void
+    @StateObject private var input = KeyInput()
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        SecureField("", text: $input.text, prompt: Text(hasSavedKey ? "密钥 ••••" : "密钥").foregroundStyle(ejaTheme.inkMuted))
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(ejaTheme.ink)
+            .textFieldStyle(.plain)
+            .focused($editing)
+            .onSubmit {
+                commit()
+                onSubmit()
+            }
+            .onChange(of: editing) { _, focused in
+                if !focused { commit() }
+            }
+            .onDisappear { commit() }
+            .modifier(CardField())
+    }
+
+    private func commit() {
+        let key = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        input.text = ""
+        if !key.isEmpty { save(key) }
     }
 }
 
