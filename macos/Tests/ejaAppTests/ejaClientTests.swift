@@ -74,7 +74,11 @@ struct ejaClientTests {
         var result: CapabilityCallResult?
         second.callCapability("shell", input: ["command": "echo alive"]) { result = $0 }
         #expect(await waitUntil { result?.output == "alive" })
-        #expect(await second.stopForUpdate())
+        let stop = Task { await second.stopForUpdate() }
+        let competingStop = Task { await second.stopForUpdate() }
+        let stopped = await stop.value
+        let competingStopped = await competingStop.value
+        #expect(stopped != competingStopped)
         #expect(!second.isReady)
         #expect(await waitUntil { second.isReady })
     }

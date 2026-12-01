@@ -320,6 +320,11 @@ public final class HostClient: ObservableObject {
     private static let protocolVersion = 3
     private static let maxStreamItems = 1000
 
+    private enum IdleShutdown {
+        case waiting
+        case blocked
+    }
+
     @Published public private(set) var isReady: Bool = false
     @Published public private(set) var alreadyRunning: Bool = false
     @Published public private(set) var alreadyRunningPid: Int32?
@@ -349,7 +354,7 @@ public final class HostClient: ObservableObject {
     private let shouldUseDaemon: Bool
     private let expectedHostVersion: String?
     private var hasConnected = false
-    private var updateShutdownBlocked = false
+    private var idleShutdown: IdleShutdown?
     private var hostReplacement: Task<Void, Never>?
     private var triedReplacingHost = false
     private var uiFallbackReason = ProcessInfo.processInfo.environment["eja_UI_FALLBACK_REASON"]
@@ -412,23 +417,30 @@ public final class HostClient: ObservableObject {
     public func stopForUpdate() async -> Bool {
         guard isReady, status == "idle", !ajas.contains(where: { $0.status == "running" }) else { return false }
         guard isDaemonMode else { return true }
-        guard await stopIdleDaemon() else { return false }
-        // The updater exits immediately after handing off. Recover if handing off fails.
-        scheduleReconnect()
-        return true
+        return await stopIdleDaemon()
     }
 
     private func stopIdleDaemon() async -> Bool {
-        updateShutdownBlocked = false
-        let token = connectionToken
+        guard idleShutdown == nil else { return false }
         guard sendCommand(["cmd": "shutdown", "if_idle": true]) else { return false }
+        let token = connectionToken
+        idleShutdown = .waiting
+        defer {
+            idleShutdown = nil
+            // This also restores the connection if the updater fails before relaunching.
+            if connectionToken == token && stdinHandle == nil && !manuallyShutdown {
+                scheduleReconnect()
+            }
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        while connectionToken == token && stdinHandle != nil && !updateShutdownBlocked
-            && ProcessInfo.processInfo.systemUptime < deadline {
+        while connectionToken == token && idleShutdown == .waiting && !Task.isCancelled {
+            if stdinHandle == nil && !FileManager.default.fileExists(atPath: daemonSocketPath) {
+                return true
+            }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
         }
-        return connectionToken == token && stdinHandle == nil && !updateShutdownBlocked
-            && !FileManager.default.fileExists(atPath: daemonSocketPath)
+        return false
     }
 
     public func sendMessage(_ text: String) {
@@ -684,6 +696,7 @@ public final class HostClient: ObservableObject {
             called(CapabilityCallResult(ok: false, error: "eja-host 已退出"))
         }
         if isDaemonMode && !manuallyShutdown {
+            guard idleShutdown == nil else { return }
             scheduleReconnect(
                 startIfMissing: hostReplacement != nil || FileManager.default.fileExists(atPath: daemonSocketPath)
             )
@@ -727,7 +740,6 @@ public final class HostClient: ObservableObject {
             while !Task.isCancelled && self.connectionToken == token && self.stdinHandle != nil {
                 if await self.stopIdleDaemon() {
                     self.triedReplacingHost = true
-                    self.startHost()
                     return
                 }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -930,7 +942,7 @@ public final class HostClient: ObservableObject {
                 ajas.removeAll { $0.id == id }
             }
         case "shutdown_blocked":
-            updateShutdownBlocked = true
+            if idleShutdown == .waiting { idleShutdown = .blocked }
         case "delta":
             if let chunk = json["text"] as? String, !chunk.isEmpty {
                 streamingText.append(chunk)

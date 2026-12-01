@@ -351,15 +351,11 @@ impl HostRuntime {
                     .recv()
                     .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
-            let command = match received {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.tick_timers()?;
-                    continue;
-                }
+            match received {
+                Ok(command) => self.handle_command(command, false),
+                Err(mpsc::RecvTimeoutError::Timeout) => self.tick_timers()?,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            self.handle_command(command, false);
+            }
         }
         self.stop_workers();
         self.drain_aja_completions();
@@ -462,12 +458,8 @@ impl HostRuntime {
             .next_wake_delay()
             .is_ok_and(|delay| delay.is_some_and(|delay| delay.is_zero()))
         {
-            match watch::tick(&self.eja, &self.data_dir, format_local_unix, |error| {
-                self.emit_error(error)
-            }) {
-                Ok((false, false)) => {}
-                Ok(_) => self.emit_state(None),
-                Err(err) => self.emit_error(err.to_string()),
+            if let Err(err) = self.tick_watches(true) {
+                self.emit_error(err);
             }
         }
         let _ = self.drain_aja_completions();
@@ -650,19 +642,16 @@ impl HostRuntime {
     }
 
     pub fn next_timer_delay(&self) -> Result<Option<Duration>, String> {
-        let wake = self.next_wake_delay()?;
         let retry = self
             .retry_at
             .map(|at| at.saturating_duration_since(Instant::now()));
-        let base = match (wake, retry) {
-            (Some(wake_delay), Some(retry_delay)) => Some(wake_delay.min(retry_delay)),
-            (wake_delay, retry_delay) => wake_delay.or(retry_delay),
-        };
-        if !self.oauth_cancels.is_empty() {
-            let poll = Duration::from_millis(100);
-            return Ok(Some(base.map_or(poll, |d| d.min(poll))));
-        }
-        Ok(base)
+        let oauth_poll = (!self.oauth_cancels.is_empty()).then_some(Duration::from_millis(100));
+        Ok(self
+            .next_wake_delay()?
+            .into_iter()
+            .chain(retry)
+            .chain(oauth_poll)
+            .min())
     }
 
     fn clear_retry(&mut self) {
@@ -1087,24 +1076,26 @@ impl HostRuntime {
             self.refresh_capabilities(false);
         }
         self.poll_oauth_events();
+        if !self.tick_watches(false)? && self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.retry_at = None;
+            self.process_pending_turn();
+        }
+        Ok(())
+    }
+
+    fn tick_watches(&mut self, during_turn: bool) -> Result<bool, String> {
         let (fired, checked_guards) =
             watch::tick(&self.eja, &self.data_dir, format_local_unix, |error| {
                 self.emit_error(error)
             })
             .map_err(|err| err.to_string())?;
-        if fired {
+        if fired && !during_turn {
             self.clear_retry();
             self.process_pending_turn();
-            return Ok(());
-        }
-        if checked_guards {
+        } else if fired || checked_guards {
             self.emit_state(None);
         }
-        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
-            self.retry_at = None;
-            self.process_pending_turn();
-        }
-        Ok(())
+        Ok(fired)
     }
 
     fn refresh_capabilities(&mut self, force: bool) {
@@ -1113,14 +1104,7 @@ impl HostRuntime {
             Err(err) => return self.emit_error(err),
         };
         if !force && self.capabilities_bytes == bytes {
-            let dead = self
-                .hands
-                .lock()
-                .map(|mut hands| hands.disconnect_dead())
-                .unwrap_or(false);
-            if dead {
-                self.emit_state(None);
-            }
+            self.update_dead_capabilities();
             return;
         }
         self.capabilities_bytes = bytes;
