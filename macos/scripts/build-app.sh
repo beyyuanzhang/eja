@@ -50,6 +50,8 @@ cp "${UI_DYLIB}" "${STAGE_APP}/Contents/MacOS/libejaUI.dylib"
 cp "${HOST_BIN}" "${STAGE_APP}/Contents/MacOS/eja-host"
 cp "${REPO_DIR}/PROTOCOL.md" "${STAGE_APP}/Contents/Resources/PROTOCOL.md"
 cp "${MACOS_DIR}/Resources/AppIcon.icns" "${STAGE_APP}/Contents/Resources/AppIcon.icns"
+install -m 755 "${MACOS_DIR}/Resources/ui-apply.sh" "${STAGE_APP}/Contents/Resources/"
+install -m 644 "${MACOS_DIR}/Resources/legacy-ui-digests.txt" "${STAGE_APP}/Contents/Resources/"
 
 cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

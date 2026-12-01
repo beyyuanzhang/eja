@@ -23,6 +23,10 @@ To create a `.dmg` installer:
 
 The packaging script requires Python 3.10 or later. It creates a virtual environment under `macos/build/` and installs the Finder layout tool there.
 
+## Customize the interface
+
+From the app's data directory, run `ui/apply.sh --init` to get a starting copy. Edit `ui/Sources/ejaApp` and run `ui/apply.sh` to build and enable it. eja uses the client and build template from the installed app. App updates rebuild the enabled interface and fall back to the bundled interface if the build fails.
+
 ## Run the development build
 
 From the repository root, build the host, then use SwiftPM to test and launch the development app:
