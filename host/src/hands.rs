@@ -63,15 +63,6 @@ impl Hands {
         self.capabilities.disconnect_dead()
     }
 
-    pub fn is_current(&self, spec: &ToolSpec) -> bool {
-        match spec.target {
-            ToolTarget::Capability(generation) => {
-                self.capabilities.is_current(&spec.capability, generation)
-            }
-            _ => true,
-        }
-    }
-
     pub fn set_oauth_code(&mut self, id: &str, code: Option<String>) {
         self.capabilities.set_oauth_code(id, code);
     }
@@ -92,28 +83,12 @@ impl Hands {
         self.capabilities.statuses()
     }
 
-    pub fn capability_owner(&self, capability: &str) -> Option<String> {
-        self.capabilities.owner_id(capability)
-    }
-
-    pub fn prepare_worker_call(&self, spec: &ToolSpec) -> Result<CapabilityCall, String> {
-        if !self.is_current(spec) {
-            return Err("能力已关闭或变更".into());
-        }
-        self.capabilities.prepare(&spec.capability)
-    }
-
-    pub fn call_capability(
-        &mut self,
+    pub fn prepare(
+        &self,
         capability: &str,
-        output_tag: &str,
-        input: &Value,
-    ) -> (Option<String>, ToolExecution) {
-        let owner = self.capabilities.owner_id(capability);
-        let execution = self
-            .capabilities
-            .call(capability, output_tag, input, &self.data_dir);
-        (owner, execution)
+        generation: Option<u64>,
+    ) -> Result<CapabilityCall, String> {
+        self.capabilities.prepare_generation(capability, generation)
     }
 
     pub fn tools(&self, receipt_answer: bool) -> Vec<ToolSpec> {
@@ -256,29 +231,18 @@ impl Hands {
                 ToolTarget::Kernel,
             ));
         }
-        let mut used: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
-
-        for (tool, generation) in self.capabilities.tools() {
-            let name = safe_tool_name(&tool.capability, &mut used);
-            let description = if tool.description.is_empty() {
-                format!("能力工具 {}", tool.capability)
-            } else {
-                tool.description.clone()
-            };
-            specs.push(ToolSpec {
-                capability: tool.capability.clone(),
-                name,
-                description,
-                schema: tool.input_schema.clone(),
-                target: ToolTarget::Capability(generation),
-            });
-        }
+        self.append_capability_tools(&mut specs);
         specs
     }
 
     pub fn worker_tools(&self) -> Vec<ToolSpec> {
-        let mut used = HashSet::new();
         let mut specs = Vec::new();
+        self.append_capability_tools(&mut specs);
+        specs
+    }
+
+    fn append_capability_tools(&self, specs: &mut Vec<ToolSpec>) {
+        let mut used: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
         for (tool, generation) in self.capabilities.tools() {
             let name = safe_tool_name(&tool.capability, &mut used);
             let description = if tool.description.is_empty() {
@@ -294,10 +258,9 @@ impl Hands {
                 target: ToolTarget::Capability(generation),
             });
         }
-        specs
     }
 
-    pub fn execute(&mut self, call: &Call, eja: &eja) -> ToolExecution {
+    pub fn execute_host(call: &Call, eja: &eja) -> ToolExecution {
         match call.capability.as_str() {
             "wake" => execute_wake(eja, call.id, &call.input).into(),
             "promote_tool" => {
@@ -330,12 +293,7 @@ impl Hands {
                 }
                 .into()
             }
-            other => self.capabilities.call(
-                other,
-                &format!("shell-{}", call.id),
-                &call.input,
-                &self.data_dir,
-            ),
+            other => Outcome::Failed(format!("未知宿主工具: {other}")).into(),
         }
     }
 }

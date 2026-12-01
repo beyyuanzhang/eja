@@ -40,6 +40,7 @@ pub type TargetedEventSink = Arc<dyn Fn(u64, Value) + Send + Sync>;
 pub const PROTOCOL_VERSION: u32 = 3;
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RETRY_ATTEMPTS: u8 = 3;
+const MAX_FRONTEND_CALLS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
@@ -107,6 +108,8 @@ pub enum HostCommand {
     AjaFinished,
     #[serde(skip)]
     InputClosed,
+    #[serde(skip)]
+    CapabilityFinished,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +166,8 @@ pub struct HostRuntime {
     ajas: AjaManager,
     wake_tx: Option<Sender<Result<HostCommand, String>>>,
     next_capability_call: u64,
+    frontend_calls: Vec<std::thread::JoinHandle<()>>,
+    frontend_cancel: Arc<AtomicBool>,
     oauth_tx: Sender<OAuthEvent>,
     oauth_rx: Receiver<OAuthEvent>,
     oauth_cancels: HashMap<String, Arc<AtomicBool>>,
@@ -247,11 +252,10 @@ impl HostRuntime {
             });
         let status = ("idle".into(), "在线".into());
         let cancel = Arc::clone(sandbox.cancel_flag());
-        let worker_sandbox = sandbox.with_cancel(Arc::new(AtomicBool::new(false)));
         let hands = Hands::open(
             data_dir.clone(),
             core_dir.clone(),
-            sandbox,
+            sandbox.clone(),
             &config.capabilities,
         );
         let (oauth_tx, oauth_rx) = mpsc::channel();
@@ -264,11 +268,13 @@ impl HostRuntime {
             recall: recall::Recall::new(memory),
             config,
             capabilities_bytes,
-            sandbox: worker_sandbox,
+            sandbox,
             hands: Arc::new(Mutex::new(hands)),
             ajas: AjaManager::new(),
             wake_tx: None,
             next_capability_call: 0,
+            frontend_calls: Vec::new(),
+            frontend_cancel: Arc::new(AtomicBool::new(false)),
             oauth_tx,
             oauth_rx,
             oauth_cancels: HashMap::new(),
@@ -355,7 +361,7 @@ impl HostRuntime {
             };
             self.handle_command(command, false);
         }
-        self.ajas.stop();
+        self.stop_workers();
         self.drain_aja_completions();
         Ok(())
     }
@@ -386,15 +392,6 @@ impl HostRuntime {
             }
             Ok(HostCommand::OauthCapability { id }) => self.oauth_capability(id),
             Ok(HostCommand::ReloadCapabilities) => self.reload_capabilities(),
-            Ok(command @ HostCommand::CallCapability { .. }) if during_turn => {
-                self.deferred.push_back(Ok(match client {
-                    Some(client_id) => HostCommand::FromClient {
-                        client_id,
-                        command: Box::new(Ok(command)),
-                    },
-                    None => command,
-                }));
-            }
             Ok(HostCommand::CallCapability {
                 id,
                 capability,
@@ -416,6 +413,7 @@ impl HostRuntime {
                 self.cancel.store(true, Ordering::Relaxed);
             }
             Ok(HostCommand::SyncClient { client_id }) => self.emit_state_to(Some(client_id), None),
+            Ok(HostCommand::CapabilityFinished) => self.update_dead_capabilities(),
             Ok(HostCommand::AjaFinished | HostCommand::Cancel) => {}
             Ok(HostCommand::FromClient { .. }) => unreachable!("nested client command"),
             Err(err) => reply(json!({ "event": "error", "message": err })),
@@ -498,7 +496,7 @@ impl HostRuntime {
             .map(|spec| (spec.name.clone(), spec.clone()))
             .collect();
         let hands = Arc::clone(&self.hands);
-        let sandbox = self.sandbox.with_cancel(Arc::new(AtomicBool::new(false)));
+        let sandbox = self.sandbox.clone();
         let data_dir = self.data_dir.clone();
         let emit_for_runner = Arc::clone(&self.emit);
         let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
@@ -508,7 +506,12 @@ impl HostRuntime {
             let prepared = hands
                 .lock()
                 .map_err(|_| "能力池锁异常".to_string())
-                .and_then(|hands| hands.prepare_worker_call(spec));
+                .and_then(|hands| match spec.target {
+                    ToolTarget::Capability(generation) => {
+                        hands.prepare(&spec.capability, Some(generation))
+                    }
+                    _ => Err("未知后台工具".into()),
+                });
             let call = match prepared {
                 Ok(call) => call,
                 Err(err) => return Outcome::Failed(err).into(),
@@ -807,6 +810,27 @@ impl HostRuntime {
         self.emit_state(None);
     }
 
+    fn prepare_capability(
+        &self,
+        capability: &str,
+        generation: Option<u64>,
+    ) -> Result<crate::mcp::CapabilityCall, String> {
+        self.hands
+            .lock()
+            .map_err(|_| "能力池锁异常".to_string())?
+            .prepare(capability, generation)
+    }
+
+    fn update_dead_capabilities(&self) {
+        if self
+            .hands
+            .lock()
+            .is_ok_and(|mut hands| hands.disconnect_dead())
+        {
+            self.emit_state(None);
+        }
+    }
+
     fn call_capability(
         &mut self,
         request_id: String,
@@ -815,38 +839,51 @@ impl HostRuntime {
         reply: EventSink,
     ) {
         self.refresh_capabilities(false);
-        self.next_capability_call += 1;
-        let tag = format!("cap-{}", self.next_capability_call);
-        let ((_owner, execution), dead) = match self.hands.lock() {
-            Ok(mut hands) => {
-                let res = hands.call_capability(&capability, &tag, &input);
-                let dead = hands.disconnect_dead();
-                (res, dead)
+        self.frontend_calls.retain(|thread| !thread.is_finished());
+        let call_name = capability.clone();
+        let respond = move |outcome| {
+            let mut payload = json!({
+                "event": "capability_result",
+                "id": request_id,
+                "capability": call_name,
+            });
+            match outcome {
+                Outcome::Observed(output) => {
+                    payload["ok"] = json!(true);
+                    payload["output"] = json!(output);
+                }
+                Outcome::Failed(error) | Outcome::Unknown(error) => {
+                    payload["ok"] = json!(false);
+                    payload["error"] = json!(error);
+                }
             }
-            Err(_) => ((None, Outcome::Failed("能力池锁异常".into()).into()), false),
+            reply(payload);
         };
-        if dead {
-            self.emit_state(None);
+        if self.frontend_calls.len() >= MAX_FRONTEND_CALLS {
+            respond(Outcome::Failed("前端能力调用已达并发上限".into()));
+            return;
         }
-        match execution.outcome {
-            Outcome::Observed(output) => {
-                reply(json!({
-                    "event": "capability_result",
-                    "id": request_id,
-                    "capability": capability,
-                    "ok": true,
-                    "output": output,
-                }));
+        let prepared = match self.prepare_capability(&capability, None) {
+            Ok(call) => call,
+            Err(error) => {
+                respond(Outcome::Failed(error));
+                return;
             }
-            Outcome::Failed(err) | Outcome::Unknown(err) => {
-                reply(json!({
-                    "event": "capability_result",
-                    "id": request_id,
-                    "capability": capability,
-                    "ok": false,
-                    "error": err,
-                }));
+        };
+        self.next_capability_call += 1;
+        let tag = format!("cap-{}-{}", std::process::id(), self.next_capability_call);
+        let sandbox = self.sandbox.with_cancel(Arc::clone(&self.frontend_cancel));
+        let dir = self.data_dir.clone();
+        let wake = self.wake_tx.clone();
+        let in_thread = respond.clone();
+        match std::thread::Builder::new().spawn(move || {
+            in_thread(prepared.execute(&sandbox, &dir, &tag, &input).outcome);
+            if let Some(tx) = wake {
+                let _ = tx.send(Ok(HostCommand::CapabilityFinished));
             }
+        }) {
+            Ok(thread) => self.frontend_calls.push(thread),
+            Err(error) => respond(Outcome::Failed(error.to_string())),
         }
     }
 
@@ -1363,37 +1400,36 @@ impl HostRuntime {
                     .iter()
                     .find(|tool| tool.target != ToolTarget::Kernel && tool.name == other)
                     .ok_or_else(|| eja_core::Error::Invalid(format!("未知工具: {other}")))?;
-                let is_current = self
-                    .hands
-                    .lock()
-                    .map(|hands| hands.is_current(spec))
-                    .unwrap_or(false);
-                if !is_current {
-                    return Err(eja_core::Error::Invalid(
-                        "能力已关闭或变更，请按当前工具列表重试".into(),
-                    ));
-                }
+                let prepared = match spec.target {
+                    ToolTarget::Capability(generation) => Some(
+                        self.prepare_capability(&spec.capability, Some(generation))
+                            .map_err(eja_core::Error::Invalid)?,
+                    ),
+                    _ => None,
+                };
                 let acted =
                     self.eja
                         .act(self.eja.revision()?, &spec.capability, call.args.clone())?;
-                let (owner, execution, dead) = match self.hands.lock() {
-                    Ok(mut hands) => {
-                        let owner = hands.capability_owner(&spec.capability);
-                        let exec = hands.execute(&acted, &self.eja);
-                        let dead = hands.disconnect_dead();
-                        (owner, exec, dead)
-                    }
-                    Err(_) => (None, Outcome::Failed("能力池锁异常".into()).into(), false),
+                let execution = match &prepared {
+                    Some(call) => call.execute(
+                        &self.sandbox,
+                        &self.data_dir,
+                        &format!("shell-{}", acted.id),
+                        &acted.input,
+                    ),
+                    None => Hands::execute_host(&acted, &self.eja),
                 };
                 let receipt = self.eja.finish(acted.id, execution.outcome)?;
-                if dead {
-                    self.emit_state(None);
-                }
+                self.update_dead_capabilities();
                 let Fact::Returned { outcome, .. } = receipt.fact else {
                     unreachable!()
                 };
                 if matches!(outcome, Outcome::Observed(_)) {
-                    if let Some(cap_id) = owner.filter(|id| id != "shell") {
+                    if let Some(cap_id) = prepared
+                        .as_ref()
+                        .map(|call| call.owner())
+                        .filter(|id| *id != "shell")
+                    {
                         (self.emit)(json!({
                             "event": "capability_changed",
                             "id": cap_id,
@@ -1408,6 +1444,14 @@ impl HostRuntime {
                     ToolOutput::Images(value, execution.images)
                 })
             }
+        }
+    }
+
+    fn stop_workers(&mut self) {
+        self.frontend_cancel.store(true, Ordering::Relaxed);
+        self.ajas.stop();
+        for thread in self.frontend_calls.drain(..) {
+            let _ = thread.join();
         }
     }
 
@@ -1426,7 +1470,8 @@ impl HostRuntime {
 
 impl Drop for HostRuntime {
     fn drop(&mut self) {
-        self.ajas.stop();
+        self.stop_workers();
+        let _ = self._instance_lock.unlock();
     }
 }
 
@@ -1913,16 +1958,15 @@ for line in sys.stdin:
         );
         assert!(snap.capability_statuses[2].connected);
         assert_eq!(snap.capability_statuses[2].tools[0].capability, "cap.plug");
-        let exec_call = eja_core::Call {
-            id: 1,
-            capability: "cap.plug".into(),
-            input: json!({ "msg": "free" }),
-        };
         assert_eq!(
-            rt.hands
-                .lock()
+            rt.prepare_capability("cap.plug", None)
                 .unwrap()
-                .execute(&exec_call, &rt.eja)
+                .execute(
+                    &rt.sandbox,
+                    &rt.data_dir,
+                    "test-exec",
+                    &json!({ "msg": "free" })
+                )
                 .outcome,
             Outcome::Observed("exec:free".into())
         );
@@ -3809,6 +3853,9 @@ elif args.get("action") == "read":
             json!({ "action": "write", "value": "briefing" }),
             Arc::clone(&rt.emit),
         );
+        for thread in rt.frontend_calls.drain(..) {
+            thread.join().unwrap();
+        }
         {
             let log = events.lock().unwrap();
             assert_eq!(log.len(), 1);

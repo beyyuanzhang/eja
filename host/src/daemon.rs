@@ -231,7 +231,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("demo");
         let hub = DaemonHub::new();
-        let mut runtime = HostRuntime::open(data_dir, hub.event_sink()).unwrap();
+        let mut runtime = HostRuntime::open(data_dir.clone(), hub.event_sink()).unwrap();
         runtime.set_targeted_sink(hub.targeted_sink());
         let sock_path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
@@ -267,6 +267,23 @@ mod tests {
         let shared = read_json_line(&mut r2);
         assert_eq!(shared["event"], "state");
         assert!(shared.get("save_id").is_none());
+
+        let call = |command: &str| {
+            serde_json::json!({
+                "cmd": "call_capability", "id": "same-id", "capability": "shell",
+                "input": { "command": command, "timeout_seconds": 5 }
+            })
+        };
+        writeln!(
+            c1,
+            "{}",
+            call("while [ ! -f release ]; do sleep 0.05; done; echo slow")
+        )
+        .unwrap();
+        writeln!(c2, "{}", call("echo fast")).unwrap();
+        assert_eq!(read_json_line(&mut r2)["output"], "fast");
+        fs::write(data_dir.join("release"), "").unwrap();
+        assert_eq!(read_json_line(&mut r1)["output"], "slow");
 
         // Disconnect client 1; daemon must keep serving client 2.
         drop(r1);

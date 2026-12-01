@@ -756,29 +756,20 @@ impl CapabilityPool {
             .flat_map(|active| active.tools.iter().map(|tool| (tool, active.generation)))
     }
 
-    pub fn is_current(&self, capability: &str, generation: u64) -> bool {
-        self.tools()
-            .any(|(tool, current)| current == generation && tool.capability == capability)
-    }
-
-    pub fn owner_id(&self, capability: &str) -> Option<String> {
-        self.entries.iter().find_map(|entry| {
-            let active = entry.connection.as_ref().ok()?.as_ref()?;
-            active
-                .tools
-                .iter()
-                .any(|tool| tool.capability == capability)
-                .then(|| entry.config.id.clone())
-        })
-    }
-
-    pub fn prepare(&self, capability: &str) -> Result<CapabilityCall, String> {
+    pub fn prepare_generation(
+        &self,
+        capability: &str,
+        generation: Option<u64>,
+    ) -> Result<CapabilityCall, String> {
         if let Some(call) = self.entries.iter().find_map(|entry| {
             let active = entry.connection.as_ref().ok()?.as_ref()?;
             let tool = active
                 .tools
                 .iter()
                 .find(|tool| tool.capability == capability)?;
+            if generation.is_some_and(|generation| generation != active.generation) {
+                return None;
+            }
             Some(CapabilityCall {
                 config: entry.config.clone(),
                 connection: Arc::clone(&active.connection),
@@ -787,6 +778,9 @@ impl CapabilityPool {
             })
         }) {
             return Ok(call);
+        }
+        if generation.is_some() {
+            return Err("能力已关闭或变更，请按当前工具列表重试".into());
         }
         if let Some(entry) = self.entries.iter().find(|entry| {
             if entry.config.enabled {
@@ -800,6 +794,7 @@ impl CapabilityPool {
         Err(format!("未知能力: {capability}"))
     }
 
+    #[cfg(test)]
     pub fn call(
         &self,
         capability: &str,
@@ -807,7 +802,7 @@ impl CapabilityPool {
         input: &Value,
         data_dir: &TrustedDir,
     ) -> ToolExecution {
-        match self.prepare(capability) {
+        match self.prepare_generation(capability, None) {
             Ok(call) => call.execute(&self.sandbox, data_dir, output_tag, input),
             Err(err) => Outcome::Failed(err).into(),
         }
@@ -1231,7 +1226,7 @@ mod tests {
                 generation: 1,
             })),
         });
-        let prepared = pool.prepare("cap.test.test").unwrap();
+        let prepared = pool.prepare_generation("cap.test.test", None).unwrap();
         let active_call = connection.transport.lock().unwrap();
         assert!(!pool.disconnect_dead());
         assert_eq!(pool.tools().count(), 1);
