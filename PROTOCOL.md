@@ -1,6 +1,6 @@
 # eja Host Protocol v3
 
-`eja-host` 是 eja 的不可变运行宿主，通过标准输入输出（newline-delimited JSON）与任意前端进程通信。
+`eja-host` 是 eja 的运行宿主，通过标准输入输出或 Unix 域套接字与前端通信，两种传输均使用逐行 JSON。
 
 ## 启动方式
 
@@ -17,6 +17,7 @@ eja-host --daemon --data-dir "<data_dir>"
 - 内核目录保存 `subject.db`、`config.json`、HTTP MCP OAuth 凭证 `oauth.json`、单实例锁 `host.lock`（以及启用语义编码器时按需生成的衍生缓存 `memory.db`）。macOS Seatbelt 限制 Shell、exec 插件和 stdio MCP 进程访问该目录。
 - `subject.db` 保存主体事实日志与宿主元数据。用户消息、普通唤醒与守望命中均按事实 ID 处理。命中时，宿主原子地写入世界观察并排入主动回合。回复与回合进度原子结算。
 - 宿主在恢复时按照已保存的回合游标继续处理，将中断的执行记为未知。主体只接受 v4 日志格式。语义缓存会校验编码器与日志，失效时重建。
+- `dispatch({title, goal, context?, max_steps?})` 派发独立后台任务，最多同时运行四个。任务 ID 对应派发动作的事实 ID。任务结算时，宿主把文字回执和触发主动回合的世界观察一起写入日志。宿主异常退出后，未结算任务在恢复时记为未知，由主对话获知中断。
 - 模型默认看到的是历史工具动作与回执的简要事实。参数和原文仍可通过 `read` 读取。同一未完成回合在重试或重启后沿用首次处理的日志起点，按当前窗口预算保留本轮回执详情。
 - 宿主通过同一个网关向模型和前端提供能力。宿主使用固定目录句柄读写 `capabilities.json` 和 `outputs/`，并在创建能力数据目录时拒绝沿路径跟随符号链接。能力数据目录是存储约定，进程访问范围由 OS 沙箱决定。关闭能力后，宿主在下一次执行前作废旧工具定义并拒绝该能力的新调用。前端自行决定交互方式，并通过宿主协议调用能力。
 - macOS 的 `promote_tool({name, file, equals?, contains?, not_equals?})` 注册有固定名称的本地检查（至少提供 `equals`、`contains`、`not_equals` 之一）。规则按不可变名称独立持久保存，复用同名规则需要参数一致。宿主只读数据目录直属的普通文件，最多读取 4096 字节的 UTF-8 文本，忽略末尾换行后校验所有给定谓词。
@@ -50,11 +51,14 @@ eja-host --daemon --data-dir "<data_dir>"
 - 加载更早历史 `{"cmd":"history","before":120,"limit":80}`。返回 ID 小于 `before` 的至多 `limit` 条流条目，`limit` 默认 80、上限 200。
 - 取消定时唤醒 `{"cmd":"dismiss_wake","id":"w-1"}`。宿主删除该唤醒并记录一条 `world` 通知，不触发回合，随后推送状态快照。
 - 中止后台任务 `{"cmd":"cancel_aja","id":1}`。中止指定运行中的后台执行体 `aja`。
-- 关闭守护进程 `{"cmd":"shutdown"}`。优雅取消活跃后台任务并退出守护进程。
+- 关闭守护进程 `{"cmd":"shutdown"}`。宿主中止在途执行并退出。更新应用时传入 `"if_idle":true`，宿主仅在没有活跃回合、后台任务或前端能力调用时退出，否则向请求者返回 `shutdown_blocked`。
+- 记录自定义界面回退 `{"cmd":"ui_fallback","reason":"..."}`。前端连入已有守护进程后使用，宿主记录世界观察。
 
 ## 输出事件（Host -> Frontend，每行一条 JSON）
 
-- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.6","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...],"ajas":[...]}`
+历史分页、配置保存回执、Provider 测试与模型列表、能力调用结果发送给发起请求的客户端。普通状态快照和任务进度向已同步的客户端广播。
+
+- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.12","resources_dir":"...","status":"idle","status_detail":"在线","data_dir":"...","configured":true,"config":{...},"capability_statuses":[...],"stream":[...],"concerns":[...],"wakes":[...],"ajas":[...]}`
   `config.providers[].api_key` 始终为空字符串，`has_api_key` 表示是否已保存密钥。工具事件可附带 `outcome_status`、原始回执 ID `receipt_id` 与 `truncated`，这些字段由事实日志生成。`wakes[]` 可附带 `guard`，其中 `checker` 为规则名，`remaining` 为剩余检查次数。
 - 历史分页 `{"event":"history","items":[...],"more":true}`。`items` 与 `stream` 条目格式相同，`more` 表示是否还有更早的日志。
 - 回合内活动 `{"event":"activity","status_detail":"执行 Shell"}`。回合开始和结束仍发送状态快照。
@@ -65,5 +69,6 @@ eja-host --daemon --data-dir "<data_dir>"
 - 能力调用结果 `{"event":"capability_result","id":"请求标识","capability":"cap.example","ok":true,"output":"..."}`。失败时 `ok` 为 `false` 并返回 `error` 字段。
 - 能力变更通知 `{"event":"capability_changed","id":"example","capability":"cap.example"}`。非 `shell` 能力在模型回合成功执行后广播，供任意前端按需刷新（前端主动发起的 `call_capability` 仅返回 `capability_result`，避免只读查询触发刷新回环）。
 - 后台任务状态更新 `{"event":"aja_update","aja":{"id":1,"title":"...","goal":"...","status":"running","detail":"执行 Shell (2/24)","step":2,"max_steps":24,"started_at":...}}`。后台执行体 `aja` 进度变更或结束时实时广播。
+- 后台任务移出近期列表 `{"event":"aja_update_removed","aja_id":1}`。完整结果仍可从事实日志读取。
 - 系统通知 `{"event":"notify","title":"eja","body":"..."}`
 - 错误提示 `{"event":"error","message":"..."}`

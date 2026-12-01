@@ -91,12 +91,21 @@ pub fn entries_for_turn(eja: &eja, after: Id, through: Id, trigger: Id) -> Resul
     Ok(entries)
 }
 
-pub fn record_aja_completion(eja: &eja, text: &str) -> Result<Id> {
-    eja.transaction(|tx| {
-        let id = tx.notice(Source::World, text)?;
-        tx.set_meta(&format!("aja.done.{id}"), "1")?;
-        Ok(id)
-    })
+pub fn record_aja_completion(eja: &eja, action: Id, outcome: Outcome, text: &str) -> Result<()> {
+    eja.transaction(|tx| finish_aja(tx, action, outcome, text))
+}
+
+fn finish_aja(tx: &Tx<'_>, action: Id, outcome: Outcome, text: &str) -> Result<()> {
+    tx.finish(action, outcome)?;
+    let id = tx.notice(Source::World, text)?;
+    tx.set_meta(&format!("aja.done.{id}"), "1")
+}
+
+pub fn ui_fallback_text(reason: &str, resources_dir: Option<&Path>) -> String {
+    let suffix = resources_dir
+        .map(|dir| format!(" 默认界面与协议文档位于 {}。", dir.display()))
+        .unwrap_or_default();
+    format!("自定义界面已回退到出厂界面：{reason}{suffix}")
 }
 
 pub fn bootstrap(
@@ -113,10 +122,20 @@ pub fn bootstrap(
         }
         let mut state: HostState = decode_meta(stored)?;
         for action in tx.unfinished_actions()? {
-            tx.finish(
-                action,
-                Outcome::Unknown("上次执行因宿主中断而未完成".into()),
-            )?;
+            let outcome = Outcome::Unknown("上次执行因宿主中断而未完成".into());
+            match tx.evidence(action)?.entry.fact {
+                Fact::Acted { capability, .. } if capability == "dispatch" => {
+                    finish_aja(
+                        tx,
+                        action,
+                        outcome,
+                        &format!("[aja #{action} 中断] 宿主退出前未收到任务结果。"),
+                    )?;
+                }
+                _ => {
+                    tx.finish(action, outcome)?;
+                }
+            }
         }
 
         if let Some(old) = state
@@ -135,13 +154,7 @@ pub fn bootstrap(
             )?;
         }
         if let Some(reason) = ui_fallback_reason.map(str::trim).filter(|s| !s.is_empty()) {
-            let suffix = resources_dir
-                .map(|dir| format!(" 默认界面与协议文档位于 {}。", dir.display()))
-                .unwrap_or_default();
-            tx.notice(
-                Source::World,
-                format!("自定义界面已回退到出厂界面：{reason}{suffix}"),
-            )?;
+            tx.notice(Source::World, ui_fallback_text(reason, resources_dir))?;
         }
         state.kernel_version = Some(kernel_version.to_string());
         write_meta(tx, META_STATE, &state)?;
@@ -224,6 +237,29 @@ pub fn set_kernel_version_for_test(eja: &eja, version: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_aja_is_settled_and_delivered_once() {
+        let eja = eja::open(":memory:").unwrap();
+        bootstrap(&eja, None, "1.0.12", 3, None).unwrap();
+        let action = eja
+            .act(0, "dispatch", serde_json::json!({ "title": "check" }))
+            .unwrap();
+        bootstrap(&eja, None, "1.0.12", 3, None).unwrap();
+        assert!(matches!(
+            eja.evidence(action.id).unwrap().latest.unwrap().fact,
+            Fact::Returned {
+                outcome: Outcome::Unknown(_),
+                ..
+            }
+        ));
+        let head = eja.revision().unwrap();
+        assert_eq!(next_trigger(&eja).unwrap(), Some((head, Source::World)));
+        bootstrap(&eja, None, "1.0.12", 3, None).unwrap();
+        assert_eq!(eja.revision().unwrap(), head);
+        complete_turn(&eja, head, "").unwrap();
+        assert_eq!(next_trigger(&eja).unwrap(), None);
+    }
 
     #[test]
     fn complete_turn_enforces_order_and_marks_proactive_replies() {

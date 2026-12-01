@@ -92,7 +92,7 @@ pub enum HostCommand {
         id: String,
     },
     CancelAja {
-        id: u64,
+        id: Id,
     },
     Shutdown {
         #[serde(default)]
@@ -362,7 +362,7 @@ impl HostRuntime {
                         self.tick_timers()?;
                         continue;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             };
             self.handle_command(command, false);
@@ -414,7 +414,8 @@ impl HostRuntime {
             Ok(HostCommand::UiFallback { reason }) => {
                 let reason = crate::http::truncate_utf8(reason.trim(), 4096);
                 if !reason.is_empty() {
-                    match self.eja.notice(Source::World, reason) {
+                    let text = state::ui_fallback_text(&reason, self.resources_dir.as_deref());
+                    match self.eja.notice(Source::World, text) {
                         Ok(_) => self.emit_state(None),
                         Err(err) => self.emit_error(err.to_string()),
                     }
@@ -486,7 +487,12 @@ impl HostRuntime {
             };
             let summary = item.summary.as_deref().unwrap_or_default();
             let notice = format!("[aja #{} {tag}] {}\n{summary}", item.id, item.title);
-            match state::record_aja_completion(&self.eja, &notice) {
+            let outcome = if item.status == "completed" {
+                Outcome::Observed(summary.into())
+            } else {
+                Outcome::Failed(summary.into())
+            };
+            match state::record_aja_completion(&self.eja, item.id, outcome, &notice) {
                 Ok(_) => recorded = true,
                 Err(err) => self.emit_error(format!("记录后台任务结果失败: {err}")),
             }
@@ -572,25 +578,28 @@ impl HostRuntime {
             self.local_tz,
             local_now
         );
-        let summary = self.ajas.spawn(AjaSpawnRequest {
-            run_id: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            title: title.to_string(),
-            goal: goal.to_string(),
-            context: (!context.is_empty()).then(|| context.to_string()),
-            max_steps: args["max_steps"].as_u64(),
-            window_bytes: self.config.window_max_bytes(),
-            provider,
-            model,
-            system_preamble,
-            tools: worker_tools,
-            brain: Arc::clone(&self.brain),
-            tool_runner,
-            emit: Arc::clone(&self.emit),
-            notify_done,
-        });
+        // Keep an unfinished action until the worker's result is recorded in the journal.
+        let action = self
+            .eja
+            .act(self.eja.revision()?, "dispatch", args.clone())?;
+        let summary = self.ajas.spawn(
+            action.id,
+            AjaSpawnRequest {
+                title: title.to_string(),
+                goal: goal.to_string(),
+                context: (!context.is_empty()).then(|| context.to_string()),
+                max_steps: args["max_steps"].as_u64(),
+                window_bytes: self.config.window_max_bytes(),
+                provider,
+                model,
+                system_preamble,
+                tools: worker_tools,
+                brain: Arc::clone(&self.brain),
+                tool_runner,
+                emit: Arc::clone(&self.emit),
+                notify_done,
+            },
+        );
         match summary {
             Ok(summary) => Ok(ToolOutput::Value(json!({
                 "status": "dispatched",
@@ -598,7 +607,11 @@ impl HostRuntime {
                 "title": summary.title,
                 "max_steps": summary.max_steps
             }))),
-            Err(message) => Ok(ToolOutput::Value(json!({ "error": message }))),
+            Err(message) => {
+                self.eja
+                    .finish(action.id, Outcome::Failed(message.clone()))?;
+                Ok(ToolOutput::Value(json!({ "error": message })))
+            }
         }
     }
 
@@ -1404,7 +1417,7 @@ impl HostRuntime {
             },
             "dispatch" => self.dispatch_aja(&call.args),
             "aja_status" => {
-                if let Some(id) = call.args["aja_id"].as_u64() {
+                if let Some(id) = call.args["aja_id"].as_i64() {
                     Ok(ToolOutput::Value(match self.ajas.get(id) {
                         Some(item) => json!({ "aja": item }),
                         None => json!({ "error": format!("未找到 aja #{id}") }),
@@ -1413,7 +1426,7 @@ impl HostRuntime {
                     Ok(ToolOutput::Value(json!({ "ajas": self.ajas.summaries() })))
                 }
             }
-            "aja_cancel" => match call.args["aja_id"].as_u64() {
+            "aja_cancel" => match call.args["aja_id"].as_i64() {
                 Some(id) => {
                     let ok = self.ajas.cancel(id);
                     Ok(ToolOutput::Value(json!({ "aja_id": id, "cancelled": ok })))

@@ -4,7 +4,7 @@ use crate::http::truncate_utf8;
 use crate::llm::{expire_tool_images, messages_bytes, msg_bytes, tool_messages, Brain, ToolOutput};
 use crate::runtime::EventSink;
 use crate::tool::{ToolExecution, ToolSpec};
-use eja_core::Timestamp;
+use eja_core::{Id, Timestamp};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +25,7 @@ pub type AjaToolRunner =
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AjaSummary {
-    pub id: u64,
+    pub id: Id,
     pub title: String,
     pub goal: String,
     pub status: String, // "running" | "completed" | "failed" | "cancelled"
@@ -40,7 +40,6 @@ pub struct AjaSummary {
 }
 
 pub struct AjaSpawnRequest {
-    pub run_id: u128,
     pub title: String,
     pub goal: String,
     pub context: Option<String>,
@@ -62,9 +61,8 @@ struct Worker {
 }
 
 pub struct AjaManager {
-    next_id: u64,
     records: Arc<Mutex<Vec<AjaSummary>>>,
-    workers: HashMap<u64, Worker>,
+    workers: HashMap<Id, Worker>,
     completion_tx: Sender<AjaSummary>,
     completion_rx: Receiver<AjaSummary>,
 }
@@ -73,7 +71,6 @@ impl AjaManager {
     pub fn new() -> Self {
         let (completion_tx, completion_rx) = mpsc::channel();
         Self {
-            next_id: 1,
             records: Arc::default(),
             workers: HashMap::new(),
             completion_tx,
@@ -90,11 +87,11 @@ impl AjaManager {
         self.with_summaries(<[AjaSummary]>::to_vec)
     }
 
-    pub fn get(&self, id: u64) -> Option<AjaSummary> {
+    pub fn get(&self, id: Id) -> Option<AjaSummary> {
         self.with_summaries(|records| records.iter().find(|item| item.id == id).cloned())
     }
 
-    pub fn cancel(&self, id: u64) -> bool {
+    pub fn cancel(&self, id: Id) -> bool {
         if self.get(id).is_some_and(|item| item.status == "running") {
             if let Some(worker) = self.workers.get(&id) {
                 worker.cancel.store(true, Ordering::Relaxed);
@@ -124,12 +121,10 @@ impl AjaManager {
             .collect()
     }
 
-    pub fn spawn(&mut self, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
+    pub fn spawn(&mut self, id: Id, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
         if self.workers.len() >= MAX_RUNNING_AJAS {
             return Err(format!("后台任务已达并发上限（{MAX_RUNNING_AJAS}）"));
         }
-        let id = self.next_id;
-        self.next_id += 1;
         let max_steps = req
             .max_steps
             .unwrap_or(u64::from(DEFAULT_AJA_MAX_STEPS))
@@ -204,7 +199,7 @@ impl Drop for AjaManager {
 fn update_record(
     records: &Mutex<Vec<AjaSummary>>,
     emit: &EventSink,
-    id: u64,
+    id: Id,
     mutate: impl FnOnce(&mut AjaSummary),
 ) -> AjaSummary {
     let mut records = records.lock().unwrap();
@@ -215,7 +210,7 @@ fn update_record(
 }
 
 fn run_worker(
-    id: u64,
+    id: Id,
     max_steps: u32,
     req: &AjaSpawnRequest,
     cancel: &Arc<AtomicBool>,
@@ -280,7 +275,7 @@ fn run_worker(
             }
             let label = activity_label(&call.name);
             progress(step, format!("{label} ({step}/{max_steps})"));
-            let tag = format!("aja-{}-{id}-{step}-{index}", req.run_id);
+            let tag = format!("aja-{id}-{step}-{index}");
             index += 1;
             let execution = (req.tool_runner)(&call.name, &tag, &call.args, cancel);
             let value = json!({ "outcome": execution.outcome });
@@ -392,7 +387,6 @@ mod tests {
                              done_flag: Arc<AtomicBool>|
          -> AjaSpawnRequest {
             AjaSpawnRequest {
-                run_id: 0,
                 window_bytes: WINDOW_MAX_BYTES,
                 title: title.into(),
                 goal: goal.into(),
@@ -424,13 +418,16 @@ mod tests {
             }
         };
         let spawned = mgr
-            .spawn(spawn_request(
-                provider.clone(),
-                "测试后台任务",
-                "运行 echo hi 并汇报",
-                4,
-                Arc::clone(&done_clone),
-            ))
+            .spawn(
+                1,
+                spawn_request(
+                    provider.clone(),
+                    "测试后台任务",
+                    "运行 echo hi 并汇报",
+                    4,
+                    Arc::clone(&done_clone),
+                ),
+            )
             .unwrap();
         assert_eq!(spawned.id, 1);
         assert_eq!(spawned.status, "running");
@@ -466,7 +463,6 @@ mod tests {
         };
         let request = || -> AjaSpawnRequest {
             AjaSpawnRequest {
-                run_id: 0,
                 window_bytes: WINDOW_MAX_BYTES,
                 title: "blocked".into(),
                 goal: "blocked".into(),
@@ -489,10 +485,10 @@ mod tests {
                 notify_done: Arc::new(|| {}),
             }
         };
-        for _ in 0..MAX_RUNNING_AJAS {
-            mgr.spawn(request()).unwrap();
+        for id in 1..=MAX_RUNNING_AJAS as Id {
+            mgr.spawn(id, request()).unwrap();
         }
-        assert!(mgr.spawn(request()).is_err());
+        assert!(mgr.spawn(MAX_RUNNING_AJAS as Id + 1, request()).is_err());
         mgr.stop();
         let cancelled = mgr.drain_completions();
         assert_eq!(cancelled.len(), MAX_RUNNING_AJAS);
