@@ -112,7 +112,7 @@ struct ejaApp: App {
         }
 
         MenuBarExtra {
-            Text(client.isReady ? "eja · \(client.statusDetail)" : "eja · 连接中…")
+            Text(client.isReady ? "eja · \(client.statusDetail)" : client.errorBanner ?? "eja · 连接中…")
             if !runningAjas.isEmpty {
                 Divider()
                 Text("后台任务（\(runningAjas.count)）")
@@ -137,7 +137,7 @@ struct ejaApp: App {
             Button("退出界面（保持后台常驻）") {
                 NSApp.terminate(nil)
             }
-            if client.isDaemonMode {
+            if client.isReady && client.isDaemonMode {
                 Button("停止后台守护并退出") {
                     client.shutdown(wait: false, stopDaemon: true)
                     NSApp.terminate(nil)

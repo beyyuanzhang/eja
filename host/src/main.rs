@@ -33,7 +33,10 @@ fn read_commands(
             continue;
         }
         let command = serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
-        if matches!(command, Ok(HostCommand::Cancel | HostCommand::Shutdown)) {
+        if matches!(
+            command,
+            Ok(HostCommand::Cancel | HostCommand::Shutdown { if_idle: false })
+        ) {
             cancel.store(true, Ordering::Relaxed);
         }
         if sender.send(command).is_err() {
@@ -78,7 +81,7 @@ fn send_owner(value: &Value) {
     let _ = out.flush();
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -106,9 +109,11 @@ fn main() {
             }
         };
         if let Err(err) = runtime.run(rx) {
-            runtime.emit_error(err);
+            runtime.emit_error(&err);
+            eprintln!("eja-host daemon 运行失败: {err}");
+            return std::process::ExitCode::FAILURE;
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     let emit: EventSink = Arc::new(|value| send_owner(&value));
@@ -127,4 +132,5 @@ fn main() {
     if let Err(err) = runtime.run(rx) {
         runtime.emit_error(err);
     }
+    std::process::ExitCode::SUCCESS
 }

@@ -264,9 +264,9 @@ struct ContentView: View {
                 update,
                 dataDir: client.dataDir,
                 baselineId: ui.baselineId,
-                canInstall: { canInstallUpdate }
+                canInstall: { await client.stopForUpdate() }
             ) {
-                client.shutdown(wait: true, stopDaemon: true)
+                client.shutdown(wait: true)
             }
         } label: {
             Image(systemName: "arrow.down.circle.fill")

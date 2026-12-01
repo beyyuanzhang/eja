@@ -174,7 +174,7 @@ public final class AppUpdater: ObservableObject {
         _ update: AppUpdate,
         dataDir: String,
         baselineId: Int64,
-        canInstall: @escaping () -> Bool = { true },
+        canInstall: @escaping () async -> Bool = { true },
         shutdown: @escaping () -> Void
     ) {
         guard !isBusy else { return }
@@ -206,7 +206,7 @@ public final class AppUpdater: ObservableObject {
                     try? FileManager.default.removeItem(at: stagedApp)
                     return
                 }
-                guard canInstall() else {
+                guard await canInstall() else {
                     try? FileManager.default.removeItem(at: stagedApp)
                     throw UpdaterError.message("eja 正在执行任务，请空闲后更新")
                 }
@@ -218,11 +218,12 @@ public final class AppUpdater: ObservableObject {
                         encoding: .utf8
                     )
                 }
-                try Self.launchSwapAndRelaunch(
-                    stagedApp: stagedApp,
-                    targetApp: appURL,
-                    dataDir: dataDir
-                )
+                do {
+                    try Self.launchSwapAndRelaunch(stagedApp: stagedApp, targetApp: appURL, dataDir: dataDir)
+                } catch {
+                    try? FileManager.default.removeItem(at: stagedApp)
+                    throw error
+                }
                 shutdown()
                 exit(0)
             } catch {
@@ -405,7 +406,7 @@ public final class AppUpdater: ObservableObject {
         let pid = ProcessInfo.processInfo.processIdentifier
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", swapAndRelaunchScript, "--", "\(pid)", stagedApp.path, targetApp.path, dataDir, "/usr/bin/open"]
+        process.arguments = ["-c", swapAndRelaunchScript, "--", "\(pid)", stagedApp.path, targetApp.path, dataDir, "/usr/bin/open", "60"]
         try process.run()
     }
 
@@ -415,21 +416,35 @@ public final class AppUpdater: ObservableObject {
         TARGET="$3"
         DATA_DIR="$4"
         OPEN="$5"
+        TIMEOUT="$6"
         BACKUP="$STAGED.previous"
         PREVIOUS="$(dirname "$TARGET")/.$(basename "$TARGET").previous"
-        HEALTH_RESULT="$STAGED.healthcheck"
-        if [ -e "$HEALTH_RESULT" ]; then rm -rf "$HEALTH_RESULT"; fi
+        CHECK_DIR="$(mktemp -d "$STAGED.check.XXXXXX")" || exit 1
+        HEALTH="$CHECK_DIR/ready"
+        trap 'rm -rf "$CHECK_DIR"' EXIT
         launch() {
           if [ -n "$DATA_DIR" ]; then
-            "$OPEN" -n "$TARGET" --args --data-dir "$DATA_DIR"
-          else
+            set -- "$@" --data-dir "$DATA_DIR"
+          fi
+          if [ "$#" -eq 0 ]; then
             "$OPEN" -n "$TARGET"
+          else
+            "$OPEN" -n "$TARGET" --args "$@"
           fi
         }
-        validate() {
-          local open_status="$1"
-          [ "$open_status" -eq 0 ] || return 1
-          return 0
+        await_startup() {
+          deadline=$(($(date +%s) + TIMEOUT))
+          while [ ! -f "$HEALTH" ]; do
+            if [ -f "$HEALTH.pid" ]; then
+              candidate=$(cat "$HEALTH.pid")
+              kill -0 "$candidate" 2>/dev/null || return 1
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              if [ -n "$candidate" ]; then kill "$candidate" 2>/dev/null; fi
+              return 1
+            fi
+            sleep 0.1
+          done
         }
         while kill -0 "$PID" 2>/dev/null; do sleep 0.05; done
         if ! mv "$TARGET" "$BACKUP"; then
@@ -437,7 +452,7 @@ public final class AppUpdater: ObservableObject {
           exit 1
         fi
         if mv "$STAGED" "$TARGET"; then
-          if launch && validate "$?"; then
+          if launch --update-health "$HEALTH" && await_startup; then
             rm -rf "$PREVIOUS" && mv "$BACKUP" "$PREVIOUS"
             exit $?
           fi

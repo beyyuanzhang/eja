@@ -332,20 +332,22 @@ public final class HostClient: ObservableObject {
     @Published public private(set) var concerns: [ConcernDTO] = []
     @Published public private(set) var wakes: [WakeDTO] = []
     @Published public private(set) var ajas: [AjaSummaryDTO] = []
+    @Published public private(set) var isDaemonMode = false
     @Published public private(set) var historyExhausted = false
     @Published public var providerTestResults: [String: ProviderTestResult] = [:]
     @Published public var errorBanner: String?
     public let capabilityChanged = PassthroughSubject<CapabilityChangeEvent, Never>()
-    public private(set) var isDaemonMode = false
-
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var socketReadHandle: FileHandle?
     private var connectionToken: UInt64 = 0
     private var manuallyShutdown = false
-    private var resolvedHostURL: URL?
-    private var resolvedDataDirURL: URL?
-    private var shouldUseDaemon = false
+    private let resolvedHostURL: URL?
+    private let resolvedDataDirURL: URL?
+    private let shouldUseDaemon: Bool
+    private var hasConnected = false
+    private var updateShutdownBlocked = false
+    private var uiFallbackReason = ProcessInfo.processInfo.environment["eja_UI_FALLBACK_REASON"]
     private let decoder = JSONDecoder()
     private var configSaves: [String: (HostConfigDTO) -> Void] = [:]
     private var modelLists: [String: ([String]?) -> Void] = [:]
@@ -368,19 +370,38 @@ public final class HostClient: ObservableObject {
 
     public func shutdown(wait: Bool = true, stopDaemon: Bool = false) {
         manuallyShutdown = true
-        if isDaemonMode && stopDaemon {
-            if let executableURL = resolvedHostURL,
-               Self.managesLaunchAgent(executableURL: executableURL, dataDir: resolvedDataDirURL ?? Self.defaultDataDir()) {
-                Self.bootoutLaunchAgent()
-            }
-            _ = sendCommand(["cmd": "shutdown"])
-        }
+        let stoppingDaemon = stopDaemon && isDaemonMode && sendCommand(["cmd": "shutdown"])
         connectionToken &+= 1
+        closeTransport()
+        if wait && stoppingDaemon {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            while FileManager.default.fileExists(atPath: daemonSocketPath), ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        } else if wait && !isDaemonMode {
+            process?.waitUntilExit()
+        }
+    }
+
+    private func closeTransport() {
+        if let fd = socketReadHandle?.fileDescriptor {
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
         try? stdinHandle?.close()
         stdinHandle = nil
-        try? socketReadHandle?.close()
         socketReadHandle = nil
-        if !isDaemonMode && wait { process?.waitUntilExit() }
+    }
+
+    public func stopForUpdate() async -> Bool {
+        guard isReady, status == "idle", !ajas.contains(where: { $0.status == "running" }) else { return false }
+        guard isDaemonMode else { return true }
+        updateShutdownBlocked = false
+        guard sendCommand(["cmd": "shutdown", "if_idle": true]) else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while isReady && !updateShutdownBlocked && ProcessInfo.processInfo.systemUptime < deadline {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return !isReady && !updateShutdownBlocked && !FileManager.default.fileExists(atPath: daemonSocketPath)
     }
 
     public func sendMessage(_ text: String) {
@@ -494,26 +515,22 @@ public final class HostClient: ObservableObject {
             return
         }
         let effectiveDataDir = dataDir ?? Self.defaultDataDir()
-        let socketPath = Self.kernelDir(for: effectiveDataDir)
-            .appendingPathComponent("host.sock").path
-        let managesLaunchAgent = shouldUseDaemon
-            && Self.managesLaunchAgent(executableURL: executableURL, dataDir: effectiveDataDir)
-
-        if !managesLaunchAgent, let fd = Self.connectUnixSocket(path: socketPath) {
+        let socketPath = daemonSocketPath
+        if let fd = Self.connectUnixSocket(path: socketPath) {
             attachSocket(fd: fd)
             return
         }
-        if shouldUseDaemon {
+        if shouldUseDaemon && socketPath.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) {
             isDaemonMode = true
             startDaemonAndConnect(
                 executableURL: executableURL,
                 dataDir: effectiveDataDir,
-                managesLaunchAgent: managesLaunchAgent,
                 socketPath: socketPath
             )
             return
         }
 
+        isDaemonMode = false
         let proc = Process()
         proc.executableURL = executableURL
         if let dataDir {
@@ -541,7 +558,8 @@ public final class HostClient: ObservableObject {
     private func attachSocket(fd: Int32) {
         isDaemonMode = true
         let readFD = dup(fd)
-        guard readFD >= 0 else {
+        guard readFD >= 0, fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0 else {
+            if readFD >= 0 { Darwin.close(readFD) }
             Darwin.close(fd)
             errorBanner = "无法打开守护进程连接"
             return
@@ -559,13 +577,12 @@ public final class HostClient: ObservableObject {
     private func startDaemonAndConnect(
         executableURL: URL,
         dataDir: URL,
-        managesLaunchAgent: Bool,
         socketPath: String
     ) {
         connectionToken &+= 1
         let token = connectionToken
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let managed = managesLaunchAgent
+            let managed = Self.managesLaunchAgent(executableURL: executableURL, dataDir: dataDir)
                 && Self.ensureLaunchAgent(executableURL: executableURL, dataDir: dataDir)
             let deadline = Date().addingTimeInterval(3.0)
             var fd = Self.connectUnixSocket(path: socketPath)
@@ -587,6 +604,7 @@ public final class HostClient: ObservableObject {
                     self.attachSocket(fd: fd)
                 } else {
                     self.errorBanner = "无法连接到后台守护进程 eja-host"
+                    if self.hasConnected { self.scheduleReconnect() }
                 }
             }
         }
@@ -621,14 +639,12 @@ public final class HostClient: ObservableObject {
         guard connectionToken == token else { return }
         if !isDaemonMode, process !== exited { return }
         process = nil
-        try? stdinHandle?.close()
-        stdinHandle = nil
-        try? socketReadHandle?.close()
-        socketReadHandle = nil
+        closeTransport()
         isReady = false
         status = "idle"
         statusDetail = ""
         streamingText = ""
+        ajas = []
         let saves = configSaves
         let lists = modelLists
         let calls = capabilityCalls
@@ -641,15 +657,32 @@ public final class HostClient: ObservableObject {
             called(CapabilityCallResult(ok: false, error: "eja-host 已退出"))
         }
         if isDaemonMode && !manuallyShutdown {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, !self.manuallyShutdown, self.stdinHandle == nil else { return }
-                self.startHost(executableURL: self.resolvedHostURL, dataDir: self.resolvedDataDirURL)
-            }
+            scheduleReconnect(startIfMissing: FileManager.default.fileExists(atPath: daemonSocketPath))
             return
         }
         if !alreadyRunning && !manuallyShutdown && errorBanner == nil {
             errorBanner = "eja-host 已退出（退出码 \(exitCode)）"
         }
+    }
+
+    private func scheduleReconnect(startIfMissing: Bool = true) {
+        let token = connectionToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, !self.manuallyShutdown, self.connectionToken == token else { return }
+            if startIfMissing {
+                self.startHost(executableURL: self.resolvedHostURL, dataDir: self.resolvedDataDirURL)
+            } else if let fd = Self.connectUnixSocket(path: self.daemonSocketPath) {
+                self.attachSocket(fd: fd)
+            } else {
+                self.errorBanner = "后台守护进程已停止"
+                self.scheduleReconnect(startIfMissing: false)
+            }
+        }
+    }
+
+    private var daemonSocketPath: String {
+        Self.kernelDir(for: resolvedDataDirURL ?? Self.defaultDataDir())
+            .appendingPathComponent("host.sock").path
     }
 
     private nonisolated static func defaultDataDir() -> URL {
@@ -664,7 +697,7 @@ public final class HostClient: ObservableObject {
     }
 
     private nonisolated static func kernelDir(for dataDir: URL) -> URL {
-        let standardized = dataDir.standardizedFileURL
+        let standardized = dataDir.resolvingSymlinksInPath().standardizedFileURL
         let name = standardized.lastPathComponent
         let kernelName = name.lowercased() == "eja" ? "ai.eja.kernel" : "\(name).kernel"
         return standardized.deletingLastPathComponent()
@@ -674,6 +707,10 @@ public final class HostClient: ObservableObject {
     private nonisolated static func connectUnixSocket(path: String) -> Int32? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
@@ -709,6 +746,7 @@ public final class HostClient: ObservableObject {
         let proc = Process()
         proc.executableURL = executableURL
         proc.arguments = ["--daemon", "--data-dir", dataDir.path]
+        proc.environment = ProcessInfo.processInfo.environment.filter { $0.key != "eja_UI_FALLBACK_REASON" }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -724,7 +762,7 @@ public final class HostClient: ObservableObject {
             "Label": "ai.eja.daemon",
             "ProgramArguments": [executableURL.path, "--daemon", "--data-dir", dataDir.path],
             "RunAtLoad": true,
-            "KeepAlive": true,
+            "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Background",
         ]
         do {
@@ -739,14 +777,10 @@ public final class HostClient: ObservableObject {
             }
             let domain = "gui/\(getuid())"
             return launchctl(["bootstrap", domain, plistURL.path])
-                || launchctl(["print", "\(domain)/ai.eja.daemon"])
+                || launchctl(["kickstart", "\(domain)/ai.eja.daemon"])
         } catch {
             return false
         }
-    }
-
-    private nonisolated static func bootoutLaunchAgent() {
-        _ = launchctl(["bootout", "gui/\(getuid())/ai.eja.daemon"])
     }
 
     private nonisolated static func launchctl(_ arguments: [String]) -> Bool {
@@ -802,6 +836,11 @@ public final class HostClient: ObservableObject {
             wakes = state.wakes ?? []
             ajas = state.ajas ?? []
             isReady = true
+            hasConnected = true
+            if isDaemonMode, let reason = uiFallbackReason,
+               sendCommand(["cmd": "ui_fallback", "reason": reason]) {
+                uiFallbackReason = nil
+            }
             if let id = state.saveId {
                 configSaves.removeValue(forKey: id)?(config)
             }
@@ -823,6 +862,12 @@ public final class HostClient: ObservableObject {
                     ajas.insert(update.aja, at: 0)
                 }
             }
+        case "aja_update_removed":
+            if let id = json["aja_id"] as? UInt64 {
+                ajas.removeAll { $0.id == id }
+            }
+        case "shutdown_blocked":
+            updateShutdownBlocked = true
         case "delta":
             if let chunk = json["text"] as? String, !chunk.isEmpty {
                 streamingText.append(chunk)

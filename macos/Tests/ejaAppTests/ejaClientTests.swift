@@ -51,8 +51,36 @@ struct ejaClientTests {
     }
 
     @Test
-    func updaterRestoresPreviousAppWhenOpenFails() throws {
-        for rejectNew in [false, true] {
+    @MainActor
+    func daemonSurvivesFrontendExitAndCanStopForUpdate() async throws {
+        let directory = URL(fileURLWithPath: "/tmp/eja-\(UUID().uuidString.prefix(8))")
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        let data = directory.appendingPathComponent("data")
+        let alias = directory.appendingPathComponent("alias")
+        let host = resolveHostBinary()
+        let first = HostClient(hostExecutableURL: host, dataDir: data, useDaemon: true)
+        defer { first.shutdown(stopDaemon: true) }
+        try #require(await waitUntil { first.isReady })
+        #expect(first.isDaemonMode)
+        try manager.createSymbolicLink(at: alias, withDestinationURL: data)
+        let second = HostClient(hostExecutableURL: host, dataDir: alias, useDaemon: false)
+        defer { second.shutdown(stopDaemon: true) }
+        try #require(await waitUntil { second.isReady })
+        #expect(second.isDaemonMode)
+        first.shutdown()
+
+        var result: CapabilityCallResult?
+        second.callCapability("shell", input: ["command": "echo alive"]) { result = $0 }
+        #expect(await waitUntil { result?.output == "alive" })
+        #expect(await second.stopForUpdate())
+        #expect(!second.isReady)
+    }
+
+    @Test
+    func updaterRetainsPreviousAppOnlyAfterStartup() throws {
+        for mode in ["ready", "open-fails", "startup-fails"] {
             let directory = try makeTempDir()
             defer { try? FileManager.default.removeItem(at: directory) }
             let target = directory.appendingPathComponent("eja.app")
@@ -67,7 +95,12 @@ struct ejaClientTests {
             try "earlier".write(to: previous.appendingPathComponent("version"), atomically: true, encoding: .utf8)
             let launchScript = #"""
             #!/bin/sh
-            [ "$eja_TEST_REJECT_NEW" = 0 ] || [ "$(cat "$2/version")" = old ]
+            [ "$(cat "$2/version")" = old ] && exit 0
+            case "$eja_TEST_STARTUP" in
+              ready) [ "$4" = --update-health ] && touch "$5" ;;
+              open-fails) exit 1 ;;
+              startup-fails) exit 0 ;;
+            esac
             """#
             try launchScript.write(to: launcher, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
@@ -75,16 +108,17 @@ struct ejaClientTests {
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = [
                 "-c", AppUpdater.swapAndRelaunchScript, "--",
-                String(Int32.max), staged.path, target.path, "", launcher.path,
+                String(Int32.max), staged.path, target.path, "", launcher.path, "1",
             ]
-            process.environment = ["eja_TEST_REJECT_NEW": rejectNew ? "1" : "0"]
+            process.environment = ["eja_TEST_STARTUP": mode]
             try process.run()
             process.waitUntilExit()
-            #expect(process.terminationStatus == (rejectNew ? 1 : 0))
+            let installed = mode == "ready"
+            #expect(process.terminationStatus == (installed ? 0 : 1))
             let activeVersion = try String(contentsOf: target.appendingPathComponent("version"), encoding: .utf8)
             let retainedVersion = try String(contentsOf: previous.appendingPathComponent("version"), encoding: .utf8)
-            #expect(activeVersion == (rejectNew ? "old" : "new"))
-            #expect(retainedVersion == (rejectNew ? "earlier" : "old"))
+            #expect(activeVersion == (installed ? "new" : "old"))
+            #expect(retainedVersion == (installed ? "old" : "earlier"))
             #expect(!FileManager.default.fileExists(atPath: staged.path))
         }
     }

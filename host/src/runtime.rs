@@ -94,7 +94,13 @@ pub enum HostCommand {
     CancelAja {
         id: u64,
     },
-    Shutdown,
+    Shutdown {
+        #[serde(default)]
+        if_idle: bool,
+    },
+    UiFallback {
+        reason: String,
+    },
     #[serde(skip)]
     SyncClient {
         client_id: u64,
@@ -405,10 +411,31 @@ impl HostRuntime {
             Ok(HostCommand::CancelAja { id }) => {
                 self.ajas.cancel(id);
             }
+            Ok(HostCommand::UiFallback { reason }) => {
+                let reason = crate::http::truncate_utf8(reason.trim(), 4096);
+                if !reason.is_empty() {
+                    match self.eja.notice(Source::World, reason) {
+                        Ok(_) => self.emit_state(None),
+                        Err(err) => self.emit_error(err.to_string()),
+                    }
+                }
+            }
             Ok(HostCommand::InputClosed) if during_turn => {
                 self.deferred.push_back(Ok(HostCommand::InputClosed));
             }
-            Ok(HostCommand::Shutdown | HostCommand::InputClosed) => {
+            Ok(HostCommand::Shutdown { if_idle: true })
+                if during_turn
+                    || self.ajas.with_summaries(|tasks| {
+                        tasks.iter().any(|task| task.status == "running")
+                    })
+                    || self
+                        .frontend_calls
+                        .iter()
+                        .any(|thread| !thread.is_finished()) =>
+            {
+                reply(json!({ "event": "shutdown_blocked" }));
+            }
+            Ok(HostCommand::Shutdown { .. } | HostCommand::InputClosed) => {
                 self.shutting_down = true;
                 self.cancel.store(true, Ordering::Relaxed);
             }

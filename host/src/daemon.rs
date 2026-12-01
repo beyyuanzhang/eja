@@ -160,7 +160,10 @@ impl DaemonHub {
                         }
                         let command =
                             serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
-                        if matches!(command, Ok(HostCommand::Cancel | HostCommand::Shutdown)) {
+                        if matches!(
+                            command,
+                            Ok(HostCommand::Cancel | HostCommand::Shutdown { if_idle: false })
+                        ) {
                             client_cancel.store(true, Ordering::Relaxed);
                         }
                         if client_tx
@@ -282,6 +285,8 @@ mod tests {
         .unwrap();
         writeln!(c2, "{}", call("echo fast")).unwrap();
         assert_eq!(read_json_line(&mut r2)["output"], "fast");
+        writeln!(c2, "{{\"cmd\":\"shutdown\",\"if_idle\":true}}").unwrap();
+        assert_eq!(read_json_line(&mut r2)["event"], "shutdown_blocked");
         fs::write(data_dir.join("release"), "").unwrap();
         assert_eq!(read_json_line(&mut r1)["output"], "slow");
 
