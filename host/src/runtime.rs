@@ -99,7 +99,14 @@ pub enum HostCommand {
         client_id: u64,
     },
     #[serde(skip)]
+    FromClient {
+        client_id: u64,
+        command: Box<Result<HostCommand, String>>,
+    },
+    #[serde(skip)]
     AjaFinished,
+    #[serde(skip)]
+    InputClosed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +177,7 @@ pub struct HostRuntime {
     emit: EventSink,
     emit_to: Option<TargetedEventSink>,
     cancel: Arc<AtomicBool>,
+    shutting_down: bool,
 }
 
 fn needs_mcp_connection(capability: &CapabilityConfig) -> bool {
@@ -275,6 +283,7 @@ impl HostRuntime {
             emit,
             emit_to: None,
             cancel,
+            shutting_down: false,
         })
     }
 
@@ -315,7 +324,7 @@ impl HostRuntime {
         self.drain_turn_commands();
         self.process_pending_turn();
         self.recall.warm(&self.eja);
-        loop {
+        while !self.shutting_down {
             if self.drain_aja_completions() && self.retry_at.is_none() {
                 self.process_pending_turn();
                 continue;
@@ -344,76 +353,84 @@ impl HostRuntime {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             };
-            match command {
-                Ok(HostCommand::Send { text }) => self.handle_user_message(&text),
-                Ok(HostCommand::SaveConfig { config, id }) => {
-                    self.save_config_request(config, id, true)
+            self.handle_command(command, false);
+        }
+        self.ajas.stop();
+        self.drain_aja_completions();
+        Ok(())
+    }
+
+    fn handle_command(&mut self, command: Result<HostCommand, String>, during_turn: bool) {
+        let (client, command) = match command {
+            Ok(HostCommand::FromClient { client_id, command }) => (Some(client_id), *command),
+            command => (None, command),
+        };
+        let reply = self.reply_sink(client);
+        match command {
+            Ok(HostCommand::Send { text }) if during_turn => {
+                if self.record_user_message(&text) {
+                    self.emit_state(None);
                 }
-                Ok(HostCommand::TestProvider {
-                    id,
-                    provider,
-                    model,
-                }) => self.test_provider(id, provider, model),
-                Ok(HostCommand::ListModels { id, provider }) => {
-                    self.list_provider_models(id, provider)
-                }
-                Ok(HostCommand::OauthCapability { id }) => self.oauth_capability(id),
-                Ok(HostCommand::ReloadCapabilities) => self.reload_capabilities(),
-                Ok(HostCommand::CallCapability {
-                    id,
-                    capability,
-                    input,
-                }) => self.call_capability(id, capability, input),
-                Ok(HostCommand::Cancel) => self.cancel.store(false, Ordering::Relaxed),
-                Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
-                Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
-                Ok(HostCommand::CancelAja { id }) => {
-                    self.ajas.cancel(id);
-                }
-                Ok(HostCommand::AjaFinished) => {}
-                Ok(HostCommand::Shutdown) => {
-                    self.ajas.stop();
-                    self.drain_aja_completions();
-                    return Ok(());
-                }
-                Ok(HostCommand::SyncClient { client_id }) => {
-                    self.emit_state_to(Some(client_id), None);
-                }
-                Err(err) => self.emit_error(err),
             }
+            Ok(HostCommand::Send { text }) => self.handle_user_message(&text),
+            Ok(HostCommand::SaveConfig { config, id }) => {
+                self.save_config_request(config, id, !during_turn, client)
+            }
+            Ok(HostCommand::TestProvider {
+                id,
+                provider,
+                model,
+            }) => self.test_provider(id, provider, model, reply),
+            Ok(HostCommand::ListModels { id, provider }) => {
+                self.list_provider_models(id, provider, reply)
+            }
+            Ok(HostCommand::OauthCapability { id }) => self.oauth_capability(id),
+            Ok(HostCommand::ReloadCapabilities) => self.reload_capabilities(),
+            Ok(command @ HostCommand::CallCapability { .. }) if during_turn => {
+                self.deferred.push_back(Ok(match client {
+                    Some(client_id) => HostCommand::FromClient {
+                        client_id,
+                        command: Box::new(Ok(command)),
+                    },
+                    None => command,
+                }));
+            }
+            Ok(HostCommand::CallCapability {
+                id,
+                capability,
+                input,
+            }) => {
+                self.call_capability(id, capability, input, reply);
+            }
+            Ok(HostCommand::Cancel) if !during_turn => self.cancel.store(false, Ordering::Relaxed),
+            Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit, &reply),
+            Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
+            Ok(HostCommand::CancelAja { id }) => {
+                self.ajas.cancel(id);
+            }
+            Ok(HostCommand::InputClosed) if during_turn => {
+                self.deferred.push_back(Ok(HostCommand::InputClosed));
+            }
+            Ok(HostCommand::Shutdown | HostCommand::InputClosed) => {
+                self.shutting_down = true;
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(HostCommand::SyncClient { client_id }) => self.emit_state_to(Some(client_id), None),
+            Ok(HostCommand::AjaFinished | HostCommand::Cancel) => {}
+            Ok(HostCommand::FromClient { .. }) => unreachable!("nested client command"),
+            Err(err) => reply(json!({ "event": "error", "message": err })),
         }
     }
 
     fn drain_turn_commands(&mut self) {
-        while let Some(command) = self.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) {
-            match command {
-                Ok(HostCommand::Send { text }) => {
-                    if self.record_user_message(&text) {
-                        self.emit_state(None);
-                    }
-                }
-                Ok(HostCommand::SaveConfig { config, id }) => {
-                    self.save_config_request(config, id, false)
-                }
-                Ok(HostCommand::ReloadCapabilities) => self.reload_capabilities(),
-                Ok(HostCommand::Cancel) => {}
-                Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit),
-                Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
-                Ok(HostCommand::CancelAja { id }) => {
-                    self.ajas.cancel(id);
-                }
-                Ok(HostCommand::AjaFinished) => {
-                    let _ = self.drain_aja_completions();
-                }
-                Ok(HostCommand::SyncClient { client_id }) => {
-                    self.emit_state_to(Some(client_id), None);
-                }
-                Ok(HostCommand::Shutdown) => {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.deferred.push_back(Ok(HostCommand::Shutdown));
-                }
-                command => self.deferred.push_back(command),
-            }
+        while !self.shutting_down {
+            let Some(command) = self.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else {
+                break;
+            };
+            self.handle_command(command, true);
+        }
+        if self.shutting_down {
+            return;
         }
         if self
             .next_wake_delay()
@@ -593,7 +610,7 @@ impl HostRuntime {
     }
 
     pub fn process_pending_turn(&mut self) {
-        loop {
+        while !self.shutting_down {
             match state::next_trigger(&self.eja) {
                 Ok(Some((id, source))) => {
                     let completed = self.run_turn(source != Source::Person, id);
@@ -669,17 +686,29 @@ impl HostRuntime {
             payload["save_id"] = Value::String(id);
         }
         payload["event"] = Value::String("state".into());
+        let sink = self.reply_sink(client_id);
         self.ajas.with_summaries(|tasks| {
             payload["ajas"] = json!(tasks);
-            if let (Some(sink), Some(id)) = (&self.emit_to, client_id) {
-                (sink)(id, payload);
-            } else {
-                (self.emit)(payload);
+            if client_id.is_some() && payload.get("save_id").is_some() {
+                let mut shared = payload.clone();
+                shared.as_object_mut().unwrap().remove("save_id");
+                (self.emit)(shared);
             }
+            sink(payload);
         });
     }
 
-    fn emit_history(&self, before: Id, limit: Option<usize>) {
+    fn reply_sink(&self, client: Option<u64>) -> EventSink {
+        match (client, &self.emit_to) {
+            (Some(id), Some(sink)) => {
+                let sink = Arc::clone(sink);
+                Arc::new(move |value| sink(id, value))
+            }
+            _ => Arc::clone(&self.emit),
+        }
+    }
+
+    fn emit_history(&self, before: Id, limit: Option<usize>, reply: &EventSink) {
         let limit = limit.unwrap_or(80).clamp(1, 200);
         let end = before.saturating_sub(1).max(0);
         let through = self.eja.revision().unwrap_or(end).min(end + limit as Id);
@@ -690,14 +719,14 @@ impl HostRuntime {
             span = span.saturating_mul(2);
             match self.eja.entries_after(start, through) {
                 Ok(entries) => items = build_stream(&entries, &proactive),
-                Err(err) => return self.emit_error(err.to_string()),
+                Err(err) => return reply(json!({ "event": "error", "message": err.to_string() })),
             }
             items.retain(|item| item.id < before);
         }
         let excess = items.len().saturating_sub(limit);
         items.drain(..excess);
         let more = start > 0 || excess > 0;
-        (self.emit)(json!({ "event": "history", "items": items, "more": more }));
+        reply(json!({ "event": "history", "items": items, "more": more }));
     }
 
     fn dismiss_wake(&self, id: &str) {
@@ -713,15 +742,25 @@ impl HostRuntime {
 
     #[cfg(test)]
     fn save_config(&mut self, patch: impl Into<ConfigPatch>) {
-        self.save_config_request(patch.into(), None, true);
+        self.save_config_request(patch.into(), None, true, None);
     }
 
-    fn save_config_request(&mut self, patch: ConfigPatch, id: Option<String>, resume: bool) {
+    fn save_config_request(
+        &mut self,
+        patch: ConfigPatch,
+        id: Option<String>,
+        resume: bool,
+        client: Option<u64>,
+    ) {
         let result = self.apply_config_patch(patch);
         if let Err(err) = &result {
-            self.emit_error(err);
+            self.reply_sink(client)(json!({ "event": "error", "message": err }));
         }
-        self.emit_state(id);
+        if id.is_some() {
+            self.emit_state_to(client, id);
+        } else {
+            self.emit_state(None);
+        }
         if resume && result.is_ok() && self.config.is_configured() {
             self.clear_retry();
             self.process_pending_turn();
@@ -768,7 +807,13 @@ impl HostRuntime {
         self.emit_state(None);
     }
 
-    pub fn call_capability(&mut self, request_id: String, capability: String, input: Value) {
+    fn call_capability(
+        &mut self,
+        request_id: String,
+        capability: String,
+        input: Value,
+        reply: EventSink,
+    ) {
         self.refresh_capabilities(false);
         self.next_capability_call += 1;
         let tag = format!("cap-{}", self.next_capability_call);
@@ -785,7 +830,7 @@ impl HostRuntime {
         }
         match execution.outcome {
             Outcome::Observed(output) => {
-                (self.emit)(json!({
+                reply(json!({
                     "event": "capability_result",
                     "id": request_id,
                     "capability": capability,
@@ -794,7 +839,7 @@ impl HostRuntime {
                 }));
             }
             Outcome::Failed(err) | Outcome::Unknown(err) => {
-                (self.emit)(json!({
+                reply(json!({
                     "event": "capability_result",
                     "id": request_id,
                     "capability": capability,
@@ -889,10 +934,15 @@ impl HostRuntime {
         changed
     }
 
-    fn test_provider(&self, id: String, mut provider: ProviderConfig, model: String) {
+    fn test_provider(
+        &self,
+        id: String,
+        mut provider: ProviderConfig,
+        model: String,
+        emit: EventSink,
+    ) {
         provider.reuse_api_key(&self.config.providers);
         let brain = Arc::clone(&self.brain);
-        let emit = Arc::clone(&self.emit);
         std::thread::spawn(move || {
             let (ok, message) = match brain.test_connection(&provider, &model) {
                 Ok(message) => (true, message),
@@ -902,9 +952,8 @@ impl HostRuntime {
         });
     }
 
-    fn list_provider_models(&self, id: String, mut provider: ProviderConfig) {
+    fn list_provider_models(&self, id: String, mut provider: ProviderConfig, emit: EventSink) {
         provider.reuse_api_key(&self.config.providers);
-        let emit = Arc::clone(&self.emit);
         std::thread::spawn(move || {
             emit(match list_models(&provider) {
                 Ok(models) => json!({"event":"provider_models", "id":id, "models":models}),
@@ -1747,8 +1796,8 @@ mod tests {
             .finish(call.id, Outcome::Observed("ok".into()))
             .unwrap();
 
-        rt.emit_history(receipt.id, Some(1));
-        rt.emit_history(call.id, Some(1));
+        rt.emit_history(receipt.id, Some(1), &rt.emit);
+        rt.emit_history(call.id, Some(1), &rt.emit);
         {
             let events = events.lock().unwrap();
             let pages: Vec<&Value> = events
@@ -3758,6 +3807,7 @@ elif args.get("action") == "read":
             "req-1".into(),
             "cap.desk".into(),
             json!({ "action": "write", "value": "briefing" }),
+            Arc::clone(&rt.emit),
         );
         {
             let log = events.lock().unwrap();
@@ -3779,6 +3829,7 @@ elif args.get("action") == "read":
             "req-2".into(),
             "cap.desk".into(),
             json!({ "action": "read" }),
+            Arc::clone(&rt.emit),
         );
         {
             let log = events.lock().unwrap();

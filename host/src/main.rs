@@ -33,15 +33,14 @@ fn read_commands(
             continue;
         }
         let command = serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
-        if matches!(command, Ok(HostCommand::Cancel)) {
+        if matches!(command, Ok(HostCommand::Cancel | HostCommand::Shutdown)) {
             cancel.store(true, Ordering::Relaxed);
         }
         if sender.send(command).is_err() {
             return;
         }
     }
-    cancel.store(true, Ordering::Relaxed);
-    let _ = sender.send(Ok(HostCommand::Shutdown));
+    let _ = sender.send(Ok(HostCommand::InputClosed));
 }
 
 fn default_data_dir() -> PathBuf {

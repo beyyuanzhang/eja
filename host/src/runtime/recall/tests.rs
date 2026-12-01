@@ -370,7 +370,7 @@ fn run_rsi_lineage(config: Option<&HostConfig>) {
         )
         .unwrap();
         if let Some(config) = config {
-            rt.save_config_request(config.clone().into(), None, false);
+            rt.save_config_request(config.clone().into(), None, false, None);
         }
         (rt, judge, errors)
     };

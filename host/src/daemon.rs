@@ -17,6 +17,7 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const CLIENT_QUEUE_CAPACITY: usize = 64;
 
 struct Client {
+    ready: bool,
     events: SyncSender<Arc<str>>,
     stream: UnixStream,
 }
@@ -63,13 +64,16 @@ impl DaemonHub {
     pub fn broadcast(&self, value: &Value) {
         let line: Arc<str> = format!("{value}\n").into();
         if let Ok(mut clients) = self.clients.lock() {
-            clients.retain(|_, client| client.events.try_send(Arc::clone(&line)).is_ok());
+            clients.retain(|_, client| {
+                !client.ready || client.events.try_send(Arc::clone(&line)).is_ok()
+            });
         }
     }
 
     pub fn send_to(&self, client_id: u64, value: &Value) {
         if let Ok(mut clients) = self.clients.lock() {
-            if let Some(client) = clients.get(&client_id) {
+            if let Some(client) = clients.get_mut(&client_id) {
+                client.ready = true;
                 if client.events.try_send(format!("{value}\n").into()).is_err() {
                     clients.remove(&client_id);
                 }
@@ -97,7 +101,11 @@ impl DaemonHub {
         }
         let listener = UnixListener::bind(sock_path)
             .map_err(|err| format!("监听守护进程 socket 失败 ({}): {err}", sock_path.display()))?;
-        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
+        let guard = SocketGuard {
+            path: sock_path.to_path_buf(),
+        };
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("设置守护进程 socket 权限失败: {err}"))?;
 
         let hub = Arc::clone(self);
         thread::spawn(move || {
@@ -118,7 +126,14 @@ impl DaemonHub {
                 let client_id = hub.next_id.fetch_add(1, Ordering::Relaxed);
                 let (events, pending) = mpsc::sync_channel::<Arc<str>>(CLIENT_QUEUE_CAPACITY);
                 if let Ok(mut clients) = hub.clients.lock() {
-                    clients.insert(client_id, Client { events, stream });
+                    clients.insert(
+                        client_id,
+                        Client {
+                            ready: false,
+                            events,
+                            stream,
+                        },
+                    );
                 }
                 if tx.send(Ok(HostCommand::SyncClient { client_id })).is_err() {
                     hub.remove_client(client_id);
@@ -145,10 +160,16 @@ impl DaemonHub {
                         }
                         let command =
                             serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
-                        if matches!(command, Ok(HostCommand::Cancel)) {
+                        if matches!(command, Ok(HostCommand::Cancel | HostCommand::Shutdown)) {
                             client_cancel.store(true, Ordering::Relaxed);
                         }
-                        if client_tx.send(command).is_err() {
+                        if client_tx
+                            .send(Ok(HostCommand::FromClient {
+                                client_id,
+                                command: Box::new(command),
+                            }))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -157,9 +178,7 @@ impl DaemonHub {
             }
         });
 
-        Ok(SocketGuard {
-            path: sock_path.to_path_buf(),
-        })
+        Ok(guard)
     }
 }
 
@@ -186,6 +205,7 @@ mod tests {
             (
                 1,
                 Client {
+                    ready: true,
                     events: slow_events,
                     stream: slow,
                 },
@@ -193,6 +213,7 @@ mod tests {
             (
                 2,
                 Client {
+                    ready: true,
                     events: fast_events,
                     stream: fast,
                 },
@@ -222,7 +243,7 @@ mod tests {
             runtime.run(rx).unwrap();
         });
 
-        let c1 = UnixStream::connect(&sock_path).unwrap();
+        let mut c1 = UnixStream::connect(&sock_path).unwrap();
         c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r1 = BufReader::new(c1.try_clone().unwrap());
         let s1 = read_json_line(&mut r1);
@@ -233,6 +254,19 @@ mod tests {
         let mut r2 = BufReader::new(c2.try_clone().unwrap());
         let s2 = read_json_line(&mut r2);
         assert_eq!(s2["event"], "state");
+
+        writeln!(c1, "{{\"cmd\":\"history\",\"before\":1}}").unwrap();
+        assert_eq!(read_json_line(&mut r1)["event"], "history");
+        writeln!(
+            c1,
+            "{{\"cmd\":\"save_config\",\"id\":\"c1-save\",\"config\":{{}}}}"
+        )
+        .unwrap();
+        assert_eq!(read_json_line(&mut r1)["event"], "state");
+        assert_eq!(read_json_line(&mut r1)["save_id"], "c1-save");
+        let shared = read_json_line(&mut r2);
+        assert_eq!(shared["event"], "state");
+        assert!(shared.get("save_id").is_none());
 
         // Disconnect client 1; daemon must keep serving client 2.
         drop(r1);
