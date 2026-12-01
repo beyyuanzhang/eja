@@ -24,8 +24,9 @@ use std::thread;
 
 fn read_commands(
     reader: impl BufRead,
-    sender: Sender<Result<HostCommand, String>>,
-    cancel: Arc<AtomicBool>,
+    sender: &Sender<Result<HostCommand, String>>,
+    cancel: &AtomicBool,
+    client_id: Option<u64>,
 ) {
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -39,11 +40,20 @@ fn read_commands(
         ) {
             cancel.store(true, Ordering::Relaxed);
         }
-        if sender.send(command).is_err() {
+        let incoming = match client_id {
+            Some(client_id) => Ok(HostCommand::FromClient {
+                client_id,
+                command: Box::new(command),
+            }),
+            None => command,
+        };
+        if sender.send(incoming).is_err() {
             return;
         }
     }
-    let _ = sender.send(Ok(HostCommand::InputClosed));
+    if client_id.is_none() {
+        let _ = sender.send(Ok(HostCommand::InputClosed));
+    }
 }
 
 fn default_data_dir() -> PathBuf {
@@ -128,7 +138,7 @@ fn main() -> std::process::ExitCode {
     let (tx, rx) = mpsc::channel();
     runtime.set_wake_sender(tx.clone());
     let cancel = runtime.cancel_handle();
-    thread::spawn(move || read_commands(io::stdin().lock(), tx, cancel));
+    thread::spawn(move || read_commands(io::stdin().lock(), &tx, &cancel, None));
     if let Err(err) = runtime.run(rx) {
         runtime.emit_error(err);
     }

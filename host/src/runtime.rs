@@ -102,10 +102,6 @@ pub enum HostCommand {
         reason: String,
     },
     #[serde(skip)]
-    SyncClient {
-        client_id: u64,
-    },
-    #[serde(skip)]
     FromClient {
         client_id: u64,
         command: Box<Result<HostCommand, String>>,
@@ -438,7 +434,6 @@ impl HostRuntime {
                 self.shutting_down = true;
                 self.cancel.store(true, Ordering::Relaxed);
             }
-            Ok(HostCommand::SyncClient { client_id }) => self.emit_state_to(Some(client_id), None),
             Ok(HostCommand::CapabilityFinished) => self.update_dead_capabilities(),
             Ok(HostCommand::AjaFinished | HostCommand::Cancel) => {}
             Ok(HostCommand::FromClient { .. }) => unreachable!("nested client command"),
@@ -469,6 +464,29 @@ impl HostRuntime {
             }
         }
         let _ = self.drain_aja_completions();
+    }
+
+    // Keep journal and command handling on the host thread while external I/O waits.
+    fn wait_during_turn<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> Result<T, String> {
+        std::thread::scope(|scope| {
+            let (done, result) = mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let _ = done.send(work());
+                })
+                .map_err(|err| format!("无法启动回合执行线程: {err}"))?;
+            let value = loop {
+                self.drain_turn_commands();
+                match result.recv_timeout(Duration::from_millis(25)) {
+                    Ok(value) => break Some(value),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                }
+            };
+            let _ = worker.join();
+            self.drain_turn_commands();
+            value.ok_or_else(|| "回合执行线程异常退出".into())
+        })
     }
 
     fn drain_aja_completions(&mut self) -> bool {
@@ -1206,20 +1224,28 @@ impl HostRuntime {
                 .lock()
                 .map(|hands| hands.tools(search_turn.is_some()))
                 .unwrap_or_default();
-            let emit = &self.emit;
-            let reply = match self.brain.complete_streaming(
-                &provider,
-                &model,
-                &system,
-                &messages,
-                &tools,
-                &mut |delta| {
-                    if !proactive && !delta.is_empty() {
-                        (emit)(json!({ "event": "delta", "text": delta }));
-                    }
-                },
-                &self.cancel,
-            ) {
+            let brain = Arc::clone(&self.brain);
+            let emit = Arc::clone(&self.emit);
+            let cancel = Arc::clone(&self.cancel);
+            let result = self.wait_during_turn(|| {
+                brain.complete_streaming(
+                    &provider,
+                    &model,
+                    &system,
+                    &messages,
+                    &tools,
+                    &mut |delta| {
+                        if !proactive && !delta.is_empty() && !cancel.load(Ordering::Relaxed) {
+                            emit(json!({ "event": "delta", "text": delta }));
+                        }
+                    },
+                    &cancel,
+                )
+            });
+            if self.cancelled() {
+                break;
+            }
+            let reply = match result.and_then(|reply| reply) {
                 Ok(r) => r,
                 Err(err) => {
                     recoverable = is_recoverable_llm_error(&err);
@@ -1449,12 +1475,19 @@ impl HostRuntime {
                     self.eja
                         .act(self.eja.revision()?, &spec.capability, call.args.clone())?;
                 let execution = match &prepared {
-                    Some(call) => call.execute(
-                        &self.sandbox,
-                        &self.data_dir,
-                        &format!("shell-{}", acted.id),
-                        &acted.input,
-                    ),
+                    Some(call) => {
+                        let sandbox = self.sandbox.clone();
+                        let data_dir = self.data_dir.clone();
+                        self.wait_during_turn(|| {
+                            call.execute(
+                                &sandbox,
+                                &data_dir,
+                                &format!("shell-{}", acted.id),
+                                &acted.input,
+                            )
+                        })
+                        .unwrap_or_else(|err| Outcome::Unknown(err).into())
+                    }
                     None => Hands::execute_host(&acted, &self.eja),
                 };
                 let receipt = self.eja.finish(acted.id, execution.outcome)?;

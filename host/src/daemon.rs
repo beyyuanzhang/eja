@@ -2,7 +2,7 @@ use crate::runtime::{EventSink, HostCommand, TargetedEventSink};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,7 +17,6 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const CLIENT_QUEUE_CAPACITY: usize = 64;
 
 struct Client {
-    ready: bool,
     events: SyncSender<Arc<str>>,
     stream: UnixStream,
 }
@@ -39,14 +38,21 @@ impl Drop for SocketGuard {
 }
 
 pub struct DaemonHub {
-    clients: Mutex<HashMap<u64, Client>>,
+    connections: Mutex<Connections>,
     next_id: AtomicU64,
+}
+
+#[derive(Default)]
+struct Connections {
+    clients: HashMap<u64, Client>,
+    // Replay the latest shared snapshot before the new connection receives live events.
+    state: Option<Arc<str>>,
 }
 
 impl DaemonHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            clients: Mutex::new(HashMap::new()),
+            connections: Mutex::default(),
             next_id: AtomicU64::new(1),
         })
     }
@@ -63,27 +69,31 @@ impl DaemonHub {
 
     pub fn broadcast(&self, value: &Value) {
         let line: Arc<str> = format!("{value}\n").into();
-        if let Ok(mut clients) = self.clients.lock() {
-            clients.retain(|_, client| {
-                !client.ready || client.events.try_send(Arc::clone(&line)).is_ok()
-            });
+        if let Ok(mut connections) = self.connections.lock() {
+            if value["event"] == "state" {
+                connections.state = Some(Arc::clone(&line));
+            }
+            if connections.state.is_some() {
+                connections
+                    .clients
+                    .retain(|_, client| client.events.try_send(Arc::clone(&line)).is_ok());
+            }
         }
     }
 
     pub fn send_to(&self, client_id: u64, value: &Value) {
-        if let Ok(mut clients) = self.clients.lock() {
-            if let Some(client) = clients.get_mut(&client_id) {
-                client.ready = true;
+        if let Ok(mut connections) = self.connections.lock() {
+            if let Some(client) = connections.clients.get(&client_id) {
                 if client.events.try_send(format!("{value}\n").into()).is_err() {
-                    clients.remove(&client_id);
+                    connections.clients.remove(&client_id);
                 }
             }
         }
     }
 
     fn remove_client(&self, client_id: u64) {
-        if let Ok(mut guard) = self.clients.lock() {
-            guard.remove(&client_id);
+        if let Ok(mut connections) = self.connections.lock() {
+            connections.clients.remove(&client_id);
         }
     }
 
@@ -125,19 +135,13 @@ impl DaemonHub {
                 };
                 let client_id = hub.next_id.fetch_add(1, Ordering::Relaxed);
                 let (events, pending) = mpsc::sync_channel::<Arc<str>>(CLIENT_QUEUE_CAPACITY);
-                if let Ok(mut clients) = hub.clients.lock() {
-                    clients.insert(
-                        client_id,
-                        Client {
-                            ready: false,
-                            events,
-                            stream,
-                        },
-                    );
-                }
-                if tx.send(Ok(HostCommand::SyncClient { client_id })).is_err() {
-                    hub.remove_client(client_id);
-                    return;
+                if let Ok(mut connections) = hub.connections.lock() {
+                    if let Some(state) = &connections.state {
+                        let _ = events.try_send(Arc::clone(state));
+                    }
+                    connections
+                        .clients
+                        .insert(client_id, Client { events, stream });
                 }
                 let writer_hub = Arc::clone(&hub);
                 thread::spawn(move || {
@@ -152,30 +156,12 @@ impl DaemonHub {
                 let client_tx = tx.clone();
                 let client_cancel = Arc::clone(&cancel);
                 thread::spawn(move || {
-                    let reader = BufReader::new(reader_stream);
-                    for line in reader.lines() {
-                        let Ok(line) = line else { break };
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let command =
-                            serde_json::from_str(&line).map_err(|err| format!("无效指令: {err}"));
-                        if matches!(
-                            command,
-                            Ok(HostCommand::Cancel | HostCommand::Shutdown { if_idle: false })
-                        ) {
-                            client_cancel.store(true, Ordering::Relaxed);
-                        }
-                        if client_tx
-                            .send(Ok(HostCommand::FromClient {
-                                client_id,
-                                command: Box::new(command),
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                    crate::read_commands(
+                        BufReader::new(reader_stream),
+                        &client_tx,
+                        &client_cancel,
+                        Some(client_id),
+                    );
                     client_hub.remove_client(client_id);
                 });
             }
@@ -189,6 +175,7 @@ impl DaemonHub {
 mod tests {
     use super::*;
     use crate::runtime::HostRuntime;
+    use std::io::BufRead;
 
     fn read_json_line(reader: &mut BufReader<UnixStream>) -> Value {
         let mut line = String::new();
@@ -198,17 +185,102 @@ mod tests {
     }
 
     #[test]
+    fn new_frontend_can_sync_and_read_history_during_model_io() {
+        use crate::config::ProviderConfig;
+        use crate::llm::{Brain, ModelReply};
+        use crate::tool::ToolSpec;
+        use std::sync::mpsc::Receiver;
+
+        struct StalledModel(Sender<()>, Mutex<Receiver<()>>);
+        impl Brain for StalledModel {
+            fn complete(
+                &self,
+                _: &ProviderConfig,
+                _: &str,
+                _: &str,
+                _: &[Value],
+                _: &[ToolSpec],
+            ) -> Result<ModelReply, String> {
+                self.0.send(()).unwrap();
+                self.1
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|err| err.to_string())?;
+                Ok(ModelReply {
+                    text: "done".into(),
+                    message: Value::Null,
+                    calls: vec![],
+                })
+            }
+
+            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = DaemonHub::new();
+        let (started, entered) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let brain = Arc::new(StalledModel(started, Mutex::new(blocked)));
+        let mut runtime =
+            HostRuntime::open_with_brain(tmp.path().join("data"), brain, hub.event_sink()).unwrap();
+        runtime.set_targeted_sink(hub.targeted_sink());
+        let path = runtime.core_dir_path().join("host.sock");
+        let (tx, rx) = mpsc::channel();
+        let guard = hub.serve(&path, tx, runtime.cancel_handle()).unwrap();
+        let runner = thread::spawn(move || {
+            let _guard = guard;
+            runtime.run(rx).unwrap();
+        });
+        let mut first = UnixStream::connect(&path).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut initial = BufReader::new(first.try_clone().unwrap());
+        assert_eq!(read_json_line(&mut initial)["event"], "state");
+        let config = serde_json::json!({
+            "cmd": "save_config", "id": "setup",
+            "config": {
+                "providers": [{
+                    "id": "test", "name": "test", "kind": "openai", "base_url": "http://localhost",
+                    "api_key": "fixture", "models": ["model"]
+                }],
+                "judge": {"provider_id": "test", "model": "model"}
+            }
+        });
+        writeln!(first, "{config}").unwrap();
+        assert_eq!(read_json_line(&mut initial)["configured"], true);
+        assert_eq!(read_json_line(&mut initial)["save_id"], "setup");
+        writeln!(first, "{{\"cmd\":\"send\",\"text\":\"test\"}}").unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut second = UnixStream::connect(&path).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut events = BufReader::new(second.try_clone().unwrap());
+        assert_eq!(read_json_line(&mut events)["status"], "thinking");
+        writeln!(second, "{{\"cmd\":\"history\",\"before\":1}}").unwrap();
+        assert_eq!(read_json_line(&mut events)["event"], "history");
+        release.send(()).unwrap();
+        writeln!(second, "{{\"cmd\":\"shutdown\"}}").unwrap();
+        runner.join().unwrap();
+    }
+
+    #[test]
     fn a_full_client_queue_does_not_block_other_clients() {
         let hub = DaemonHub::new();
         let (slow, _slow_peer) = UnixStream::pair().unwrap();
         let (fast, _fast_peer) = UnixStream::pair().unwrap();
         let (slow_events, _pending_slow) = mpsc::sync_channel(1);
         let (fast_events, pending_fast) = mpsc::sync_channel(2);
-        hub.clients.lock().unwrap().extend([
+        hub.broadcast(&serde_json::json!({"event": "state"}));
+        hub.connections.lock().unwrap().clients.extend([
             (
                 1,
                 Client {
-                    ready: true,
                     events: slow_events,
                     stream: slow,
                 },
@@ -216,7 +288,6 @@ mod tests {
             (
                 2,
                 Client {
-                    ready: true,
                     events: fast_events,
                     stream: fast,
                 },
@@ -224,7 +295,7 @@ mod tests {
         ]);
         hub.broadcast(&serde_json::json!({"event": "first"}));
         hub.broadcast(&serde_json::json!({"event": "second"}));
-        assert!(!hub.clients.lock().unwrap().contains_key(&1));
+        assert!(!hub.connections.lock().unwrap().clients.contains_key(&1));
         assert!(pending_fast.recv().unwrap().contains("first"));
         assert!(pending_fast.recv().unwrap().contains("second"));
     }
