@@ -35,7 +35,7 @@ eja-host --daemon --data-dir "<data_dir>"
 
 `stdio` 和 Streamable HTTP MCP 服务须支持 `2026-07-28`。同一 MCP 连接同时处理一个调用。连接繁忙时，新的调用会立即返回失败，其它连接和对话可继续。OpenAI 和 Anthropic 官方端点的提示缓存参数由 Provider 适配器设置。
 
-前端与 `eja-host` 使用同一构建的协议 v3，不做旧版本兼容。
+前端与 `eja-host` 使用协议 v3。macOS 安装包校验宿主版本，发现旧守护进程时等其空闲后切换到包内宿主。
 
 ## 输入指令（Frontend -> Host，每行一条 JSON）
 

@@ -77,16 +77,11 @@ let uiDir = dataDir.appendingPathComponent("ui", isDirectory: true)
 let bootMarker = uiDir.appendingPathComponent(".booting")
 let prepareScript = Bundle.main.resourceURL?.appendingPathComponent("ui-apply.sh")
 
-// The updater waits for AppKit startup instead of treating an accepted open request as success.
+// The client signals readiness after connecting to the matching host.
 if let flag = CommandLine.arguments.firstIndex(of: "--update-health"),
    flag + 1 < CommandLine.arguments.count {
     let health = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
     try? "\(getpid())".write(to: health.appendingPathExtension("pid"), atomically: true, encoding: .utf8)
-    _ = NotificationCenter.default.addObserver(
-        forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: nil
-    ) { _ in
-        try? Data().write(to: health, options: .atomic)
-    }
 }
 
 let safeMode = isSafeModeRequested()

@@ -76,6 +76,29 @@ struct ejaClientTests {
         #expect(await waitUntil { result?.output == "alive" })
         #expect(await second.stopForUpdate())
         #expect(!second.isReady)
+        #expect(await waitUntil { second.isReady })
+    }
+
+    @Test
+    @MainActor
+    func olderFrontendRejectsHostWithoutStoppingIt() async throws {
+        let directory = URL(fileURLWithPath: "/tmp/eja-\(UUID().uuidString.prefix(8))")
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        let dataDir = directory.appendingPathComponent("data")
+        let host = resolveHostBinary()
+        let owner = HostClient(hostExecutableURL: host, dataDir: dataDir, useDaemon: true)
+        defer { owner.shutdown(stopDaemon: true) }
+        try #require(await waitUntil { owner.isReady })
+
+        let old = HostClient(hostExecutableURL: host, dataDir: dataDir, useDaemon: true, expectedHostVersion: "0.0.0")
+        defer { old.shutdown() }
+        #expect(await waitUntil { old.errorBanner?.contains("不匹配") == true })
+        #expect(!old.isReady)
+        var output: String?
+        owner.callCapability("shell", input: ["command": "echo alive"]) { output = $0.output }
+        #expect(await waitUntil { output == "alive" })
     }
 
     @Test
@@ -270,15 +293,17 @@ for line in sys.stdin:
         let client = HostClient(hostExecutableURL: URL(fileURLWithPath: "/bin/cat"), dataDir: dir)
         defer { client.shutdown() }
 
-        client.handleEventLine(
+        let thinkingState =
             Data(#"{"event":"state","protocol_version":3,"status":"thinking","status_detail":"思考中…","data_dir":"/tmp/eja","configured":true,"config":{"providers":[],"judge":{"provider_id":"","model":""},"capabilities":[]},"capability_statuses":[],"stream":[]}"#.utf8)
-        )
+        client.handleEventLine(thinkingState)
         #expect(client.status == "thinking")
         #expect(client.statusDetail == "思考中…")
         #expect(client.streamingText == "")
 
         client.handleEventLine(Data(#"{"event":"delta","text":"你好"}"#.utf8))
         client.handleEventLine(Data(#"{"event":"delta","text":"，世界"}"#.utf8))
+        #expect(client.streamingText == "你好，世界")
+        client.handleEventLine(thinkingState)
         #expect(client.streamingText == "你好，世界")
 
         client.handleEventLine(Data(#"{"event":"activity","status_detail":"执行 Shell"}"#.utf8))

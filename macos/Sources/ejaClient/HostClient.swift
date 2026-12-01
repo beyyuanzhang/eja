@@ -283,6 +283,7 @@ public struct ProviderTestResult: Equatable, Sendable {
 }
 
 private struct StateEventDTO: Decodable {
+    let kernelVersion: String?
     let status: String
     let statusDetail: String
     let dataDir: String
@@ -297,6 +298,7 @@ private struct StateEventDTO: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case status, config, stream, configured, concerns, wakes, ajas
+        case kernelVersion = "kernel_version"
         case statusDetail = "status_detail"
         case dataDir = "data_dir"
         case capabilityStatuses = "capability_statuses"
@@ -345,15 +347,28 @@ public final class HostClient: ObservableObject {
     private let resolvedHostURL: URL?
     private let resolvedDataDirURL: URL?
     private let shouldUseDaemon: Bool
+    private let expectedHostVersion: String?
     private var hasConnected = false
     private var updateShutdownBlocked = false
+    private var hostReplacement: Task<Void, Never>?
+    private var triedReplacingHost = false
     private var uiFallbackReason = ProcessInfo.processInfo.environment["eja_UI_FALLBACK_REASON"]
     private let decoder = JSONDecoder()
     private var configSaves: [String: (HostConfigDTO) -> Void] = [:]
     private var modelLists: [String: ([String]?) -> Void] = [:]
     private var capabilityCalls: [String: (CapabilityCallResult) -> Void] = [:]
 
-    public init(hostExecutableURL: URL? = nil, dataDir: URL? = nil, useDaemon: Bool? = nil) {
+    public convenience init(hostExecutableURL: URL? = nil, dataDir: URL? = nil, useDaemon: Bool? = nil) {
+        let bundle = Bundle.main
+        self.init(
+            hostExecutableURL: hostExecutableURL, dataDir: dataDir, useDaemon: useDaemon,
+            expectedHostVersion: bundle.bundleURL.pathExtension == "app"
+                ? bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                : nil
+        )
+    }
+
+    init(hostExecutableURL: URL?, dataDir: URL?, useDaemon: Bool?, expectedHostVersion: String?) {
         if Bundle.main.bundleURL.pathExtension == "app" {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
@@ -362,14 +377,16 @@ public final class HostClient: ObservableObject {
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         self.resolvedHostURL = resolvedHost
         self.resolvedDataDirURL = resolvedDataDir
+        self.expectedHostVersion = expectedHostVersion
         self.shouldUseDaemon = useDaemon
             ?? (Bundle.main.bundleURL.pathExtension == "app"
                 || ProcessInfo.processInfo.environment["eja_DAEMON"] == "1")
-        startHost(executableURL: resolvedHost, dataDir: resolvedDataDir)
+        startHost()
     }
 
     public func shutdown(wait: Bool = true, stopDaemon: Bool = false) {
         manuallyShutdown = true
+        hostReplacement?.cancel()
         let stoppingDaemon = stopDaemon && isDaemonMode && sendCommand(["cmd": "shutdown"])
         connectionToken &+= 1
         closeTransport()
@@ -395,13 +412,23 @@ public final class HostClient: ObservableObject {
     public func stopForUpdate() async -> Bool {
         guard isReady, status == "idle", !ajas.contains(where: { $0.status == "running" }) else { return false }
         guard isDaemonMode else { return true }
+        guard await stopIdleDaemon() else { return false }
+        // The updater exits immediately after handing off. Recover if handing off fails.
+        scheduleReconnect()
+        return true
+    }
+
+    private func stopIdleDaemon() async -> Bool {
         updateShutdownBlocked = false
+        let token = connectionToken
         guard sendCommand(["cmd": "shutdown", "if_idle": true]) else { return false }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        while isReady && !updateShutdownBlocked && ProcessInfo.processInfo.systemUptime < deadline {
+        while connectionToken == token && stdinHandle != nil && !updateShutdownBlocked
+            && ProcessInfo.processInfo.systemUptime < deadline {
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
         }
-        return !isReady && !updateShutdownBlocked && !FileManager.default.fileExists(atPath: daemonSocketPath)
+        return connectionToken == token && stdinHandle == nil && !updateShutdownBlocked
+            && !FileManager.default.fileExists(atPath: daemonSocketPath)
     }
 
     public func sendMessage(_ text: String) {
@@ -509,12 +536,12 @@ public final class HostClient: ObservableObject {
         }
     }
 
-    private func startHost(executableURL: URL?, dataDir: URL?) {
-        guard let executableURL else {
+    private func startHost() {
+        guard let executableURL = resolvedHostURL else {
             errorBanner = "找不到 eja-host，请先运行 ./macos/scripts/build-app.sh"
             return
         }
-        let effectiveDataDir = dataDir ?? Self.defaultDataDir()
+        let effectiveDataDir = resolvedDataDirURL ?? Self.defaultDataDir()
         let socketPath = daemonSocketPath
         if let fd = Self.connectUnixSocket(path: socketPath) {
             attachSocket(fd: fd)
@@ -533,7 +560,7 @@ public final class HostClient: ObservableObject {
         isDaemonMode = false
         let proc = Process()
         proc.executableURL = executableURL
-        if let dataDir {
+        if let dataDir = resolvedDataDirURL {
             proc.arguments = ["--data-dir", dataDir.path]
         }
         let inPipe = Pipe()
@@ -657,7 +684,9 @@ public final class HostClient: ObservableObject {
             called(CapabilityCallResult(ok: false, error: "eja-host 已退出"))
         }
         if isDaemonMode && !manuallyShutdown {
-            scheduleReconnect(startIfMissing: FileManager.default.fileExists(atPath: daemonSocketPath))
+            scheduleReconnect(
+                startIfMissing: hostReplacement != nil || FileManager.default.fileExists(atPath: daemonSocketPath)
+            )
             return
         }
         if !alreadyRunning && !manuallyShutdown && errorBanner == nil {
@@ -670,7 +699,7 @@ public final class HostClient: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, !self.manuallyShutdown, self.connectionToken == token else { return }
             if startIfMissing {
-                self.startHost(executableURL: self.resolvedHostURL, dataDir: self.resolvedDataDirURL)
+                self.startHost()
             } else if let fd = Self.connectUnixSocket(path: self.daemonSocketPath) {
                 self.attachSocket(fd: fd)
             } else {
@@ -678,6 +707,33 @@ public final class HostClient: ObservableObject {
                 self.scheduleReconnect(startIfMissing: false)
             }
         }
+    }
+
+    private func checkHostVersion(_ version: String?) -> Bool {
+        guard let expectedHostVersion, version != expectedHostVersion else { return true }
+        isReady = false
+        guard isDaemonMode, !triedReplacingHost, let version,
+              AppUpdater.isNewerVersion(expectedHostVersion, than: version) else {
+            errorBanner = "界面版本 \(expectedHostVersion) 与宿主版本 \(version ?? "未知") 不匹配"
+            shutdown(wait: false)
+            return false
+        }
+        guard hostReplacement == nil else { return false }
+        errorBanner = "等待宿主 \(version) 空闲后切换到 \(expectedHostVersion)"
+        let token = connectionToken
+        hostReplacement = Task { [weak self] in
+            guard let self else { return }
+            defer { self.hostReplacement = nil }
+            while !Task.isCancelled && self.connectionToken == token && self.stdinHandle != nil {
+                if await self.stopIdleDaemon() {
+                    self.triedReplacingHost = true
+                    self.startHost()
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+        return false
     }
 
     private var daemonSocketPath: String {
@@ -821,9 +877,10 @@ public final class HostClient: ObservableObject {
                 shutdown(wait: false)
                 return
             }
+            guard checkHostVersion(state.kernelVersion) else { return }
+            if state.status == "idle" || status != state.status { streamingText = "" }
             status = state.status
             statusDetail = state.statusDetail
-            streamingText = ""
             dataDir = state.dataDir
             isConfigured = state.configured
             config = state.config
@@ -835,6 +892,12 @@ public final class HostClient: ObservableObject {
             concerns = state.concerns ?? []
             wakes = state.wakes ?? []
             ajas = state.ajas ?? []
+            if !isReady {
+                let arguments = CommandLine.arguments
+                if let index = arguments.firstIndex(of: "--update-health"), index + 1 < arguments.count {
+                    try? Data().write(to: URL(fileURLWithPath: arguments[index + 1]), options: .atomic)
+                }
+            }
             isReady = true
             hasConnected = true
             if isDaemonMode, let reason = uiFallbackReason,
