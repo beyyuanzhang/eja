@@ -1,4 +1,4 @@
-use crate::aja::{AjaManager, AjaSpawnRequest, AjaSummary};
+use crate::aja::{AjaManager, AjaSpawnRequest, MAX_TASK_TEXT_BYTES};
 use crate::config::{
     write_json_atomic, CapabilityConfig, CapabilityTransport, ConfigPatch, HostConfig,
     ProviderConfig, ProviderKind,
@@ -140,8 +140,6 @@ pub struct HostState {
     pub stream: Vec<StreamItem>,
     pub concerns: Vec<ConcernDto>,
     pub wakes: Vec<WakeAlarm>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ajas: Vec<AjaSummary>,
 }
 
 pub struct HostRuntime {
@@ -318,8 +316,7 @@ impl HostRuntime {
         self.process_pending_turn();
         self.recall.warm(&self.eja);
         loop {
-            if self.drain_aja_completions() {
-                self.clear_retry();
+            if self.drain_aja_completions() && self.retry_at.is_none() {
                 self.process_pending_turn();
                 continue;
             }
@@ -373,18 +370,14 @@ impl HostRuntime {
                 Ok(HostCommand::CancelAja { id }) => {
                     self.ajas.cancel(id);
                 }
-                Ok(HostCommand::AjaFinished) => {
-                    if self.drain_aja_completions() {
-                        self.clear_retry();
-                        self.process_pending_turn();
-                    }
-                }
+                Ok(HostCommand::AjaFinished) => {}
                 Ok(HostCommand::Shutdown) => {
-                    self.ajas.cancel_all();
+                    self.ajas.stop();
+                    self.drain_aja_completions();
                     return Ok(());
                 }
                 Ok(HostCommand::SyncClient { client_id }) => {
-                    self.emit_state_to(client_id, None);
+                    self.emit_state_to(Some(client_id), None);
                 }
                 Err(err) => self.emit_error(err),
             }
@@ -413,7 +406,7 @@ impl HostRuntime {
                     let _ = self.drain_aja_completions();
                 }
                 Ok(HostCommand::SyncClient { client_id }) => {
-                    self.emit_state_to(client_id, None);
+                    self.emit_state_to(Some(client_id), None);
                 }
                 Ok(HostCommand::Shutdown) => {
                     self.cancel.store(true, Ordering::Relaxed);
@@ -449,7 +442,8 @@ impl HostRuntime {
                 "cancelled" => "已取消",
                 _ => "失败",
             };
-            let notice = format!("[aja #{} {tag}] {}\n{}", item.id, item.title, item.summary);
+            let summary = item.summary.as_deref().unwrap_or_default();
+            let notice = format!("[aja #{} {tag}] {}\n{summary}", item.id, item.title);
             match state::record_aja_completion(&self.eja, &notice) {
                 Ok(_) => recorded = true,
                 Err(err) => self.emit_error(format!("记录后台任务结果失败: {err}")),
@@ -468,6 +462,10 @@ impl HostRuntime {
             return Err(eja_core::Error::Invalid(
                 "dispatch 需要非空的 title 和 goal".into(),
             ));
+        }
+        let context = args["context"].as_str().unwrap_or("").trim();
+        if title.len() > 256 || goal.len() + context.len() > MAX_TASK_TEXT_BYTES {
+            return Err(eja_core::Error::Invalid("后台任务标题或上下文过长".into()));
         }
         let Some((provider, model)) = self.config.resolve_judge() else {
             return Err(eja_core::Error::Invalid("尚未配置可用的 LLM 模型".into()));
@@ -528,10 +526,15 @@ impl HostRuntime {
             local_now
         );
         let summary = self.ajas.spawn(AjaSpawnRequest {
+            run_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             title: title.to_string(),
             goal: goal.to_string(),
-            context: args["context"].as_str().map(String::from),
-            max_steps: args["max_steps"].as_u64().map(|n| n as u32),
+            context: (!context.is_empty()).then(|| context.to_string()),
+            max_steps: args["max_steps"].as_u64(),
+            window_bytes: self.config.window_max_bytes(),
             provider,
             model,
             system_preamble,
@@ -651,32 +654,29 @@ impl HostRuntime {
             stream: build_stream(&entries, &proactive_replies),
             concerns,
             wakes: watch::pending_wakes(&self.eja).unwrap_or_default(),
-            ajas: self.ajas.summaries(),
         }
     }
 
     fn emit_state(&self, save_id: Option<String>) {
-        if let Ok(mut payload) = serde_json::to_value(self.snapshot()) {
-            if let Some(id) = save_id {
-                payload["save_id"] = Value::String(id);
-            }
-            payload["event"] = Value::String("state".into());
-            (self.emit)(payload);
-        }
+        self.emit_state_to(None, save_id);
     }
 
-    fn emit_state_to(&self, client_id: u64, save_id: Option<String>) {
-        if let Ok(mut payload) = serde_json::to_value(self.snapshot()) {
-            if let Some(id) = save_id {
-                payload["save_id"] = Value::String(id);
-            }
-            payload["event"] = Value::String("state".into());
-            if let Some(sink) = &self.emit_to {
-                (sink)(client_id, payload);
+    fn emit_state_to(&self, client_id: Option<u64>, save_id: Option<String>) {
+        let Ok(mut payload) = serde_json::to_value(self.snapshot()) else {
+            return;
+        };
+        if let Some(id) = save_id {
+            payload["save_id"] = Value::String(id);
+        }
+        payload["event"] = Value::String("state".into());
+        self.ajas.with_summaries(|tasks| {
+            payload["ajas"] = json!(tasks);
+            if let (Some(sink), Some(id)) = (&self.emit_to, client_id) {
+                (sink)(id, payload);
             } else {
                 (self.emit)(payload);
             }
-        }
+        });
     }
 
     fn emit_history(&self, before: Id, limit: Option<usize>) {
@@ -1059,7 +1059,7 @@ impl HostRuntime {
             能力配置：{data_dir_str}/capabilities.json（支持 exec 本地插件、stdio 与 http MCP，变更自动热加载；宿主为每个能力注入 EJA_CAPABILITY_ID 与私有目录 EJA_CAPABILITY_DATA_DIR，前端通过 HostClient 的 callCapability / capabilityChanged / isCapabilityEnabled 经宿主网关消费能力，不得绕开宿主直读能力私有数据文件）\n\
             本地时区：{}{local_now}\n\n\
             前置消息是主体日志。历史工具记录有 details_omitted 时，用 read 按该条记录的 id 读取参数或回执原文。旧日志滑出窗口后折叠为活跃挂念与未决未知；更早的细节可用 search 查找。跨回合约定、长期偏好与待办须通过 keep 保持。\n\
-            最后一条用户消息、定时提醒或检查命中触发本回合。不调工具时的文本回复会发送给人；定时或守望检查未满足触发条件时回复留空以保持沉默，不要播报“仍为空/未就绪”。\n\
+            最后一条用户消息、定时提醒、检查命中或后台任务结果触发本回合。不调工具时的文本回复会发送给人；定时或守望检查未满足触发条件时回复留空以保持沉默，不要播报“仍为空/未就绪”。\n\
             【对话与工作分离】你负责与人即时对话、维护挂念与编排决策。凡是耗时较长或多步骤的工作（改/写代码、编译构建、运行 apply.sh、多源行情/网页抓取、批量处理等），不要在当前回合串行卡住，请立即调用 dispatch 派发给后台执行体（aja）并行处理，并立刻向人回复当前进度；aja 会在独立上下文中完成并自动把结论回传给你（[aja #id 完成]）。用 aja_status 查看后台任务，用 aja_cancel 中止。\n\
             工具回执记录工具返回的内容。区分实测、失败、未知与推断；未经工具回执证实的外部动作不得声称已执行。若要宣告检查通过，请引用对应规则的命中记录。",
             self.local_tz
@@ -1377,7 +1377,7 @@ impl HostRuntime {
 
 impl Drop for HostRuntime {
     fn drop(&mut self) {
-        let _ = self._instance_lock.unlock();
+        self.ajas.stop();
     }
 }
 

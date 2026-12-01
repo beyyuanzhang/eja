@@ -1,23 +1,23 @@
-use crate::config::{ProviderConfig, ProviderKind};
+use crate::config::ProviderConfig;
 use crate::hands::activity_label;
 use crate::http::truncate_utf8;
-use crate::llm::{Brain, ToolCall, ToolOutput};
+use crate::llm::{expire_tool_images, messages_bytes, msg_bytes, tool_messages, Brain, ToolOutput};
 use crate::runtime::EventSink;
 use crate::tool::{ToolExecution, ToolSpec};
-use eja_core::{Outcome, Timestamp};
+use eja_core::Timestamp;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 const MAX_HISTORY: usize = 32;
 const MAX_RUNNING_AJAS: usize = 4;
 const DEFAULT_AJA_MAX_STEPS: u32 = 24;
 const MAX_AJA_STEPS: u32 = 48;
-const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+pub const MAX_TASK_TEXT_BYTES: usize = 8 * 1024;
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 
 pub type AjaToolRunner =
@@ -39,19 +39,13 @@ pub struct AjaSummary {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AjaCompletion {
-    pub id: u64,
-    pub title: String,
-    pub status: String,
-    pub summary: String,
-}
-
 pub struct AjaSpawnRequest {
+    pub run_id: u128,
     pub title: String,
     pub goal: String,
     pub context: Option<String>,
-    pub max_steps: Option<u32>,
+    pub max_steps: Option<u64>,
+    pub window_bytes: usize,
     pub provider: ProviderConfig,
     pub model: String,
     pub system_preamble: String,
@@ -62,82 +56,84 @@ pub struct AjaSpawnRequest {
     pub notify_done: Arc<dyn Fn() + Send + Sync>,
 }
 
+struct Worker {
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
 pub struct AjaManager {
-    next_id: AtomicU64,
+    next_id: u64,
     records: Arc<Mutex<Vec<AjaSummary>>>,
-    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
-    completion_tx: Sender<AjaCompletion>,
-    completion_rx: Receiver<AjaCompletion>,
+    workers: HashMap<u64, Worker>,
+    completion_tx: Sender<AjaSummary>,
+    completion_rx: Receiver<AjaSummary>,
 }
 
 impl AjaManager {
     pub fn new() -> Self {
         let (completion_tx, completion_rx) = mpsc::channel();
         Self {
-            next_id: AtomicU64::new(1),
-            records: Arc::new(Mutex::new(Vec::new())),
-            cancels: Arc::new(Mutex::new(HashMap::new())),
+            next_id: 1,
+            records: Arc::default(),
+            workers: HashMap::new(),
             completion_tx,
             completion_rx,
         }
     }
 
+    pub fn with_summaries<T>(&self, read: impl FnOnce(&[AjaSummary]) -> T) -> T {
+        let records = self.records.lock().unwrap();
+        read(&records)
+    }
+
     pub fn summaries(&self) -> Vec<AjaSummary> {
-        self.records
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.with_summaries(<[AjaSummary]>::to_vec)
     }
 
     pub fn get(&self, id: u64) -> Option<AjaSummary> {
-        self.records
-            .lock()
-            .ok()
-            .and_then(|guard| guard.iter().find(|item| item.id == id).cloned())
+        self.with_summaries(|records| records.iter().find(|item| item.id == id).cloned())
     }
 
     pub fn cancel(&self, id: u64) -> bool {
-        let flag = self
-            .cancels
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&id).cloned());
-        if let Some(flag) = flag {
-            flag.store(true, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn cancel_all(&self) {
-        if let Ok(guard) = self.cancels.lock() {
-            for flag in guard.values() {
-                flag.store(true, Ordering::Relaxed);
+        if self.get(id).is_some_and(|item| item.status == "running") {
+            if let Some(worker) = self.workers.get(&id) {
+                worker.cancel.store(true, Ordering::Relaxed);
+                return true;
             }
         }
+        false
     }
 
-    pub fn drain_completions(&self) -> Vec<AjaCompletion> {
-        let mut out = Vec::new();
-        while let Ok(item) = self.completion_rx.try_recv() {
-            out.push(item);
+    pub fn stop(&mut self) {
+        for worker in self.workers.values() {
+            worker.cancel.store(true, Ordering::Relaxed);
         }
-        out
+        for (_, worker) in self.workers.drain() {
+            let _ = worker.thread.join();
+        }
     }
 
-    pub fn spawn(&self, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
-        if self.records.lock().is_ok_and(|guard| {
-            guard.iter().filter(|item| item.status == "running").count() >= MAX_RUNNING_AJAS
-        }) {
+    pub fn drain_completions(&mut self) -> Vec<AjaSummary> {
+        self.completion_rx
+            .try_iter()
+            .inspect(|item| {
+                if let Some(worker) = self.workers.remove(&item.id) {
+                    let _ = worker.thread.join();
+                }
+            })
+            .collect()
+    }
+
+    pub fn spawn(&mut self, req: AjaSpawnRequest) -> Result<AjaSummary, String> {
+        if self.workers.len() >= MAX_RUNNING_AJAS {
             return Err(format!("后台任务已达并发上限（{MAX_RUNNING_AJAS}）"));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id;
+        self.next_id += 1;
         let max_steps = req
             .max_steps
-            .unwrap_or(DEFAULT_AJA_MAX_STEPS)
-            .clamp(1, MAX_AJA_STEPS);
-        let now = Timestamp::now().as_unix();
+            .unwrap_or(u64::from(DEFAULT_AJA_MAX_STEPS))
+            .clamp(1, u64::from(MAX_AJA_STEPS)) as u32;
         let initial = AjaSummary {
             id,
             title: req.title.clone(),
@@ -146,83 +142,85 @@ impl AjaManager {
             detail: "已启动".into(),
             step: 0,
             max_steps,
-            started_at: now,
+            started_at: Timestamp::now().as_unix(),
             finished_at: None,
             summary: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut guard) = self.cancels.lock() {
-            guard.insert(id, Arc::clone(&cancel));
-        }
-        if let Ok(mut guard) = self.records.lock() {
-            guard.push(initial.clone());
-            if guard.len() > MAX_HISTORY {
-                let excess = guard.len() - MAX_HISTORY;
-                let mut removed = 0usize;
-                guard.retain(|item| {
-                    if removed < excess && item.status != "running" {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
-        (req.emit)(json!({ "event": "aja_update", "aja": initial }));
-
+        let worker_cancel = Arc::clone(&cancel);
         let records = Arc::clone(&self.records);
-        let cancels = Arc::clone(&self.cancels);
-        let completion_tx = self.completion_tx.clone();
-        let spawn_emit = Arc::clone(&req.emit);
-        let initial_return = initial.clone();
-
-        if let Err(error) = thread::Builder::new()
+        let completion = self.completion_tx.clone();
+        let emit = Arc::clone(&req.emit);
+        let mut summaries = self.records.lock().unwrap();
+        let thread = thread::Builder::new()
             .name(format!("aja-{id}"))
             .spawn(move || {
-                run_worker(id, max_steps, req, cancel, records, cancels, completion_tx);
+                let progress = |step, detail| {
+                    update_record(&records, &req.emit, id, |task| {
+                        task.step = step;
+                        task.detail = detail;
+                    });
+                };
+                let result = run_worker(id, max_steps, &req, &worker_cancel, progress);
+                let summary = update_record(&records, &req.emit, id, |task| {
+                    let (status, detail, summary) = if worker_cancel.load(Ordering::Relaxed) {
+                        ("cancelled", "已取消", "任务已取消。".into())
+                    } else {
+                        match result {
+                            Ok(text) => ("completed", "已完成", text),
+                            Err(error) => ("failed", "执行失败", error),
+                        }
+                    };
+                    task.status = status.into();
+                    task.detail = detail.into();
+                    task.finished_at = Some(Timestamp::now().as_unix());
+                    task.summary = Some(truncate_utf8(&summary, MAX_SUMMARY_BYTES));
+                });
+                let _ = completion.send(summary);
+                (req.notify_done)();
             })
-        {
-            if let Ok(mut guard) = self.records.lock() {
-                guard.retain(|item| item.id != id);
-            }
-            if let Ok(mut guard) = self.cancels.lock() {
-                guard.remove(&id);
-            }
-            (spawn_emit)(json!({ "event": "aja_update_removed", "aja_id": id }));
-            let error = format!("后台任务线程创建失败: {error}");
-            return Err(error);
+            .map_err(|error| format!("后台任务线程创建失败: {error}"))?;
+        if summaries.len() == MAX_HISTORY {
+            let oldest = summaries
+                .iter()
+                .position(|task| task.status != "running")
+                .unwrap();
+            let removed = summaries.remove(oldest);
+            emit(json!({ "event": "aja_update_removed", "aja_id": removed.id }));
         }
+        summaries.push(initial.clone());
+        emit(json!({ "event": "aja_update", "aja": initial }));
+        self.workers.insert(id, Worker { cancel, thread });
+        Ok(initial)
+    }
+}
 
-        Ok(initial_return)
+impl Drop for AjaManager {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 fn update_record(
-    records: &Arc<Mutex<Vec<AjaSummary>>>,
+    records: &Mutex<Vec<AjaSummary>>,
     emit: &EventSink,
     id: u64,
     mutate: impl FnOnce(&mut AjaSummary),
-) {
-    let updated = records.lock().ok().and_then(|mut guard| {
-        let entry = guard.iter_mut().find(|item| item.id == id)?;
-        mutate(entry);
-        Some(entry.clone())
-    });
-    if let Some(summary) = updated {
-        (emit)(json!({ "event": "aja_update", "aja": summary }));
-    }
+) -> AjaSummary {
+    let mut records = records.lock().unwrap();
+    let task = records.iter_mut().find(|task| task.id == id).unwrap();
+    mutate(task);
+    emit(json!({ "event": "aja_update", "aja": task }));
+    task.clone()
 }
 
 fn run_worker(
     id: u64,
     max_steps: u32,
-    req: AjaSpawnRequest,
-    cancel: Arc<AtomicBool>,
-    records: Arc<Mutex<Vec<AjaSummary>>>,
-    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
-    completion_tx: Sender<AjaCompletion>,
-) {
+    req: &AjaSpawnRequest,
+    cancel: &Arc<AtomicBool>,
+    progress: impl Fn(u32, String),
+) -> Result<String, String> {
     let system = format!(
         "你是 eja 派出的后台执行体（aja #{id}）。\n\
         你的职责是在独立上下文中专注完成下方目标，使用可用工具实测验证，完成后直接给出简洁、准确的中文结果摘要（包含关键实测数据、修改的文件路径或命令结果，不要寒暄）。\n\
@@ -241,194 +239,82 @@ fn run_worker(
         user_prompt.push_str(ctx);
     }
 
-    let mut messages = vec![json!({
-        "role": "user",
-        "content": user_prompt,
-    })];
-
-    let mut final_status = "failed".to_string();
-    let mut final_summary = format!("达到最大步数上限 ({max_steps})，任务未收敛。");
+    let prompt = json!({ "role": "user", "content": user_prompt });
+    let history_budget = req.window_bytes.saturating_sub(msg_bytes(&prompt));
+    let mut history: VecDeque<Vec<Value>> = VecDeque::new();
 
     for step in 1..=max_steps {
         if cancel.load(Ordering::Relaxed) {
-            final_status = "cancelled".into();
-            final_summary = "任务已取消。".into();
             break;
         }
-        update_record(&records, &req.emit, id, |item| {
-            item.step = step;
-            item.detail = format!("思考中… ({step}/{max_steps})");
-        });
-        let reply = match req.brain.complete_streaming(
+        progress(step, format!("思考中… ({step}/{max_steps})"));
+        let messages: Vec<_> = std::iter::once(&prompt)
+            .chain(history.iter().flatten())
+            .cloned()
+            .collect();
+        let reply = req.brain.complete_streaming(
             &req.provider,
             &req.model,
             &system,
             &messages,
             &req.tools,
             &mut |_| {},
-            &cancel,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                if cancel.load(Ordering::Relaxed) {
-                    final_status = "cancelled".into();
-                    final_summary = "任务已取消。".into();
-                } else {
-                    final_status = "failed".into();
-                    final_summary = format!("执行出错：{err}");
-                }
-                break;
-            }
-        };
-
+            cancel,
+        )?;
         if reply.calls.is_empty() {
-            final_status = "completed".into();
-            final_summary = if reply.text.trim().is_empty() {
-                "已完成。".into()
+            let text = reply.text.trim();
+            return if text.is_empty() {
+                Err("模型未返回任务结果。".into())
             } else {
-                truncate_utf8(reply.text.trim(), MAX_SUMMARY_BYTES)
+                Ok(text.into())
             };
-            break;
         }
 
-        let mut results: Vec<(ToolCall, String)> = Vec::with_capacity(reply.calls.len());
-        let mut aborted = false;
-        for (idx, call) in reply.calls.iter().enumerate() {
+        let mut index = 0;
+        let exchange = tool_messages(&req.provider.kind, reply, history_budget, |call, budget| {
             if cancel.load(Ordering::Relaxed) {
-                aborted = true;
-                break;
+                return Err("任务已取消。".into());
             }
-            let label = activity_label(&call.name).to_string();
-            update_record(&records, &req.emit, id, |item| {
-                item.detail = format!("{label} ({step}/{max_steps})");
-            });
-            let output_tag = format!("aja-{id}-{step}-{idx}");
-            let exec = (req.tool_runner)(&call.name, &output_tag, &call.args, &cancel);
-            let formatted = match exec.outcome {
-                Outcome::Observed(text) => truncate_utf8(&text, MAX_TOOL_OUTPUT_BYTES),
-                Outcome::Failed(err) => {
-                    format!("[failed] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES))
-                }
-                Outcome::Unknown(err) => {
-                    format!("[unknown] {}", truncate_utf8(&err, MAX_TOOL_OUTPUT_BYTES))
-                }
-            };
-            results.push((call.clone(), formatted));
-        }
-        if aborted || cancel.load(Ordering::Relaxed) {
-            final_status = "cancelled".into();
-            final_summary = "任务已取消。".into();
-            break;
-        }
-
-        append_tool_exchange(&req.provider.kind, &mut messages, &reply.text, &results);
-    }
-
-    if let Ok(mut guard) = cancels.lock() {
-        guard.remove(&id);
-    }
-    let finished_at = Timestamp::now().as_unix();
-    let detail = match final_status.as_str() {
-        "completed" => "已完成".to_string(),
-        "cancelled" => "已取消".to_string(),
-        _ => "执行失败".to_string(),
-    };
-    update_record(&records, &req.emit, id, |item| {
-        item.status = final_status.clone();
-        item.detail = detail;
-        item.finished_at = Some(finished_at);
-        item.summary = Some(final_summary.clone());
-    });
-
-    let _ = completion_tx.send(AjaCompletion {
-        id,
-        title: req.title,
-        status: final_status,
-        summary: final_summary,
-    });
-    (req.notify_done)();
-}
-
-fn append_tool_exchange(
-    kind: &ProviderKind,
-    messages: &mut Vec<Value>,
-    assistant_text: &str,
-    results: &[(ToolCall, String)],
-) {
-    match kind {
-        ProviderKind::OpenAi => {
-            let tool_calls: Vec<Value> = results
-                .iter()
-                .map(|(call, _)| {
-                    json!({
-                        "id": call.id,
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            "arguments": call.args.to_string(),
-                        }
-                    })
-                })
-                .collect();
-            let mut assistant = json!({
-                "role": "assistant",
-                "tool_calls": tool_calls,
-            });
-            if !assistant_text.trim().is_empty() {
-                assistant["content"] = Value::String(assistant_text.to_string());
+            if budget == 0 {
+                return Err("工具交换超过后台任务上下文预算。".into());
+            }
+            let label = activity_label(&call.name);
+            progress(step, format!("{label} ({step}/{max_steps})"));
+            let tag = format!("aja-{}-{id}-{step}-{index}", req.run_id);
+            index += 1;
+            let execution = (req.tool_runner)(&call.name, &tag, &call.args, cancel);
+            let value = json!({ "outcome": execution.outcome });
+            Ok(if execution.images.is_empty() {
+                ToolOutput::Value(value)
             } else {
-                assistant["content"] = Value::Null;
-            }
-            messages.push(assistant);
-            for (call, output) in results {
-                let _ = ToolOutput::Value(Value::Null);
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": output,
-                }));
-            }
+                ToolOutput::Images(value, execution.images)
+            })
+        })?
+        .filter(|exchange| messages_bytes(exchange) <= history_budget)
+        .ok_or("工具交换超过后台任务上下文预算。")?;
+        if let Some(previous) = history.back_mut() {
+            expire_tool_images(previous, &req.provider.kind);
         }
-        ProviderKind::Anthropic => {
-            let mut content = Vec::new();
-            if !assistant_text.trim().is_empty() {
-                content.push(json!({ "type": "text", "text": assistant_text }));
-            }
-            for (call, _) in results {
-                content.push(json!({
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": call.args,
-                }));
-            }
-            messages.push(json!({
-                "role": "assistant",
-                "content": content,
-            }));
-            let tool_results: Vec<Value> = results
-                .iter()
-                .map(|(call, output)| {
-                    json!({
-                        "type": "tool_result",
-                        "tool_use_id": call.id,
-                        "content": output,
-                    })
-                })
-                .collect();
-            messages.push(json!({
-                "role": "user",
-                "content": tool_results,
-            }));
+        history.push_back(exchange);
+        while history
+            .iter()
+            .map(|batch| messages_bytes(batch))
+            .sum::<usize>()
+            > history_budget
+        {
+            history.pop_front();
         }
     }
+    Err(format!("达到最大步数上限 ({max_steps})，任务未收敛。"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ModelReply, ToolCall};
-    use crate::tool::ToolSpec;
+    use crate::config::ProviderKind;
+    use crate::llm::{ModelReply, ToolCall, WINDOW_MAX_BYTES};
+    use crate::tool::{ModelImage, ToolSpec};
+    use eja_core::Outcome;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
@@ -442,7 +328,7 @@ mod tests {
             _provider: &ProviderConfig,
             _model: &str,
             _system: &str,
-            _messages: &[Value],
+            messages: &[Value],
             _tools: &[ToolSpec],
         ) -> Result<ModelReply, String> {
             let turn = self.calls.fetch_add(1, Ordering::Relaxed);
@@ -454,9 +340,17 @@ mod tests {
                         name: "shell".into(),
                         args: json!({"command": "echo hi"}),
                     }],
-                    message: Value::Null,
+                    message: json!({
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": { "name": "shell", "arguments": "{\"command\":\"echo hi\"}" }
+                        }]
+                    }),
                 })
             } else {
+                assert_eq!(messages[2]["tool_call_id"], "c1");
+                assert_eq!(messages[3]["content"][1]["type"], "image_url");
                 Ok(ModelReply {
                     text: "后台任务已完成：输出 hi".into(),
                     calls: Vec::new(),
@@ -476,7 +370,7 @@ mod tests {
 
     #[test]
     fn aja_runs_in_background_and_delivers_completion_summary() {
-        let mgr = AjaManager::new();
+        let mut mgr = AjaManager::new();
         let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&events);
         let done_flag = Arc::new(AtomicBool::new(false));
@@ -498,10 +392,12 @@ mod tests {
                              done_flag: Arc<AtomicBool>|
          -> AjaSpawnRequest {
             AjaSpawnRequest {
+                run_id: 0,
+                window_bytes: WINDOW_MAX_BYTES,
                 title: title.into(),
                 goal: goal.into(),
                 context: None,
-                max_steps: Some(max_steps),
+                max_steps: Some(u64::from(max_steps)),
                 provider,
                 model: "m".into(),
                 system_preamble: String::new(),
@@ -511,7 +407,13 @@ mod tests {
                 }),
                 tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
                     thread::sleep(Duration::from_millis(40));
-                    Outcome::Observed("hi".into()).into()
+                    ToolExecution {
+                        outcome: Outcome::Observed("hi".into()),
+                        images: vec![ModelImage {
+                            media_type: "image/png",
+                            bytes: vec![1, 2, 3],
+                        }],
+                    }
                 }),
                 emit: Arc::new(move |ev| {
                     events_sink.lock().unwrap().push(ev);
@@ -541,14 +443,18 @@ mod tests {
         let completions = mgr.drain_completions();
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].status, "completed");
-        assert!(completions[0].summary.contains("后台任务已完成"));
+        assert!(completions[0]
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("后台任务已完成"));
         let summary = mgr.get(1).unwrap();
         assert_eq!(summary.status, "completed");
     }
 
     #[test]
     fn aja_rejects_spawns_over_running_limit() {
-        let mgr = AjaManager::new();
+        let mut mgr = AjaManager::new();
         let provider = ProviderConfig {
             id: "p1".into(),
             name: "Mock".into(),
@@ -560,6 +466,8 @@ mod tests {
         };
         let request = || -> AjaSpawnRequest {
             AjaSpawnRequest {
+                run_id: 0,
+                window_bytes: WINDOW_MAX_BYTES,
                 title: "blocked".into(),
                 goal: "blocked".into(),
                 context: None,
@@ -585,5 +493,9 @@ mod tests {
             mgr.spawn(request()).unwrap();
         }
         assert!(mgr.spawn(request()).is_err());
+        mgr.stop();
+        let cancelled = mgr.drain_completions();
+        assert_eq!(cancelled.len(), MAX_RUNNING_AJAS);
+        assert!(cancelled.iter().all(|task| task.status == "cancelled"));
     }
 }
