@@ -143,6 +143,19 @@ struct ejaClientTests {
         }
         #expect(try apply().0 == 0)
         #expect(try apply().0 == 0)
+        let locked = Process()
+        locked.executableURL = URL(fileURLWithPath: "/bin/sh")
+        locked.arguments = ["-c", "exec 9>>\"$1\"; /usr/bin/lockf 9 && echo locked && exec sleep 30",
+                            "--", ui.appendingPathComponent(".swap.lock").path]
+        let lockReady = Pipe()
+        locked.standardOutput = lockReady
+        try locked.run()
+        defer { if locked.isRunning { locked.terminate() } }
+        #expect(lockReady.fileHandleForReading.readData(ofLength: 7) == Data("locked\n".utf8))
+        #expect(try apply().0 != 0)
+        locked.terminate()
+        locked.waitUntilExit()
+        #expect(try apply().0 == 0)
         let firstHistory = try apply(["--history"]).1
         let first = try #require(firstHistory.first)
         #expect(firstHistory.count == 1)

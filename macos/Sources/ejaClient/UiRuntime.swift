@@ -25,9 +25,14 @@ public enum UiRuntime {
           exit 1
         fi
         ;;
-      "") ;;
+      "") [ "$#" -eq 0 ] || exit 1 ;;
       *) echo "用法：apply.sh [--history | --restore 版本]" >&2; exit 1 ;;
     esac
+    exec 9>>"$UI_DIR/.swap.lock"
+    if ! /usr/bin/lockf -s -t 0 9; then
+      echo "界面正在应用或恢复，请稍后重试" >&2
+      exit 1
+    fi
     WORK="$(mktemp -d "$UI_DIR/.apply.XXXXXX")"
     swapping=0
     cleanup() {
@@ -37,13 +42,8 @@ public enum UiRuntime {
       fi
       rm -rf "$WORK"
     }
-    LOCK_DIR="$UI_DIR/.swap.lock.d"
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo "界面正在应用或恢复，请稍后重试" >&2
-      exit 1
-    fi
     trap cleanup EXIT
-    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true; exit 1' HUP INT TERM
+    trap 'exit 1' HUP INT TERM
 
     remember() {
       local original="$1" entry version_id snapshot
@@ -80,6 +80,8 @@ public enum UiRuntime {
     cp "$BIN" "$WORK/libejaUI.dylib"
     chmod 755 "$WORK/libejaUI.dylib"
     codesign --force --sign - "$WORK/libejaUI.dylib"
+    # Finish the source and binary installation together on ordinary termination.
+    trap '' HUP INT TERM
     if [ "$restoring" -eq 1 ]; then
       remember "$SOURCE"
       if [ -e "$SOURCE" ]; then mv "$SOURCE" "$WORK/previous"; fi
