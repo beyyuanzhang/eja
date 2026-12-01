@@ -125,6 +125,10 @@ impl AjaManager {
         if self.workers.len() >= MAX_RUNNING_AJAS {
             return Err(format!("后台任务已达并发上限（{MAX_RUNNING_AJAS}）"));
         }
+        let prompt = task_prompt(&req);
+        if msg_bytes(&prompt) > req.window_bytes {
+            return Err("后台任务目标和上下文超过模型窗口，请缩短后重试。".into());
+        }
         let max_steps = req
             .max_steps
             .unwrap_or(u64::from(DEFAULT_AJA_MAX_STEPS))
@@ -156,7 +160,7 @@ impl AjaManager {
                         task.detail = detail;
                     });
                 };
-                let result = run_worker(id, max_steps, &req, &worker_cancel, progress);
+                let result = run_worker(id, max_steps, &req, prompt, &worker_cancel, progress);
                 let summary = update_record(&records, &req.emit, id, |task| {
                     let (status, detail, summary) = if worker_cancel.load(Ordering::Relaxed) {
                         ("cancelled", "已取消", "任务已取消。".into())
@@ -209,20 +213,7 @@ fn update_record(
     task.clone()
 }
 
-fn run_worker(
-    id: Id,
-    max_steps: u32,
-    req: &AjaSpawnRequest,
-    cancel: &Arc<AtomicBool>,
-    progress: impl Fn(u32, String),
-) -> Result<String, String> {
-    let system = format!(
-        "你是 eja 派出的后台执行体（aja #{id}）。\n\
-        你的职责是在独立上下文中专注完成下方目标，使用可用工具实测验证，完成后直接给出简洁、准确的中文结果摘要（包含关键实测数据、修改的文件路径或命令结果，不要寒暄）。\n\
-        {}\n\
-        未经工具回执证实的外部动作不得声称已执行。",
-        req.system_preamble
-    );
+fn task_prompt(req: &AjaSpawnRequest) -> Value {
     let mut user_prompt = format!("目标：{}\n任务详情：{}", req.title, req.goal);
     if let Some(ctx) = req
         .context
@@ -234,8 +225,25 @@ fn run_worker(
         user_prompt.push_str(ctx);
     }
 
-    let prompt = json!({ "role": "user", "content": user_prompt });
-    let history_budget = req.window_bytes.saturating_sub(msg_bytes(&prompt));
+    json!({ "role": "user", "content": user_prompt })
+}
+
+fn run_worker(
+    id: Id,
+    max_steps: u32,
+    req: &AjaSpawnRequest,
+    prompt: Value,
+    cancel: &Arc<AtomicBool>,
+    progress: impl Fn(u32, String),
+) -> Result<String, String> {
+    let system = format!(
+        "你是 eja 派出的后台执行体（aja #{id}）。\n\
+        你的职责是在独立上下文中专注完成下方目标，使用可用工具实测验证，完成后直接给出简洁、准确的中文结果摘要（包含关键实测数据、修改的文件路径或命令结果，不要寒暄）。\n\
+        {}\n\
+        未经工具回执证实的外部动作不得声称已执行。",
+        req.system_preamble
+    );
+    let history_budget = req.window_bytes - msg_bytes(&prompt);
     let mut history: VecDeque<Vec<Value>> = VecDeque::new();
 
     for step in 1..=max_steps {
@@ -386,6 +394,7 @@ mod tests {
                              max_steps: u32,
                              done_flag: Arc<AtomicBool>|
          -> AjaSpawnRequest {
+            let events_sink = Arc::clone(&events_sink);
             AjaSpawnRequest {
                 window_bytes: WINDOW_MAX_BYTES,
                 title: title.into(),
@@ -417,15 +426,29 @@ mod tests {
                 }),
             }
         };
+        let mut oversized = spawn_request(
+            provider.clone(),
+            "测试后台任务",
+            "运行 echo hi 并汇报",
+            4,
+            Arc::clone(&done_clone),
+        );
+        oversized.window_bytes = msg_bytes(&task_prompt(&oversized)) - 1;
+        assert!(mgr
+            .spawn(1, oversized)
+            .unwrap_err()
+            .contains("超过模型窗口"));
+        assert!(mgr.summaries().is_empty());
+
         let spawned = mgr
             .spawn(
                 1,
                 spawn_request(
-                    provider.clone(),
+                    provider,
                     "测试后台任务",
                     "运行 echo hi 并汇报",
                     4,
-                    Arc::clone(&done_clone),
+                    done_clone,
                 ),
             )
             .unwrap();
