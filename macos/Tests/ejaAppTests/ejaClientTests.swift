@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import Testing
 @testable import ejaClient
@@ -74,13 +75,18 @@ struct ejaClientTests {
         var result: CapabilityCallResult?
         second.callCapability("shell", input: ["command": "echo alive"]) { result = $0 }
         #expect(await waitUntil { result?.output == "alive" })
+        let competitor = HostClient(hostExecutableURL: host, dataDir: data, useDaemon: true)
+        defer { competitor.shutdown(stopDaemon: true) }
+        try #require(await waitUntil { competitor.isReady })
+
         let stop = Task { await second.stopForUpdate() }
-        let competingStop = Task { await second.stopForUpdate() }
-        let stopped = await stop.value
-        let competingStopped = await competingStop.value
-        #expect(stopped != competingStopped)
-        #expect(!second.isReady)
-        #expect(await waitUntil { second.isReady })
+        let repeatedStop = Task { await second.stopForUpdate() }
+        let competingStop = Task { await competitor.stopForUpdate() }
+        let results = [await stop.value, await repeatedStop.value, await competingStop.value]
+        try #require(results.filter { $0 }.count == 1)
+        let winner = results[2] ? competitor : second
+        #expect(!winner.isReady)
+        #expect(await waitUntil { winner.isReady })
     }
 
     @Test
@@ -107,7 +113,7 @@ struct ejaClientTests {
 
     @Test
     func updaterRetainsPreviousAppOnlyAfterStartup() throws {
-        for mode in ["ready", "open-fails", "startup-fails"] {
+        for mode in ["ready", "open-fails", "startup-fails", "locked", "stale"] {
             let directory = try makeTempDir()
             defer { try? FileManager.default.removeItem(at: directory) }
             let target = directory.appendingPathComponent("eja.app")
@@ -120,6 +126,18 @@ struct ejaClientTests {
             try "old".write(to: target.appendingPathComponent("version"), atomically: true, encoding: .utf8)
             try "new".write(to: staged.appendingPathComponent("version"), atomically: true, encoding: .utf8)
             try "earlier".write(to: previous.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+            let contents = target.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: false)
+            try PropertyListSerialization.data(
+                fromPropertyList: ["CFBundleShortVersionString": "old"], format: .xml, options: 0
+            ).write(to: contents.appendingPathComponent("Info.plist"))
+            let heldLock = mode == "locked"
+                ? Darwin.open(previous.path + ".lock", O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK, 0o600)
+                : -1
+            defer { if heldLock >= 0 { Darwin.close(heldLock) } }
+            if mode == "locked" {
+                try #require(heldLock >= 0)
+            }
             let launchScript = #"""
             #!/bin/sh
             [ "$(cat "$2/version")" = old ] && exit 0
@@ -135,7 +153,7 @@ struct ejaClientTests {
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = [
                 "-c", AppUpdater.swapAndRelaunchScript, "--",
-                String(Int32.max), staged.path, target.path, "", launcher.path, "1",
+                String(Int32.max), staged.path, target.path, "", launcher.path, "1", mode == "stale" ? "other" : "old",
             ]
             process.environment = ["eja_TEST_STARTUP": mode]
             try process.run()

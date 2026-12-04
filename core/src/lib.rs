@@ -70,6 +70,16 @@ pub enum Outcome {
     Unknown(String),
 }
 
+impl Outcome {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Observed(_) => "observed",
+            Self::Failed(_) => "failed",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Fact {
@@ -150,4 +160,21 @@ pub struct eja {
     pub(crate) db: Connection,
     pub(crate) clock: Box<dyn Fn() -> Timestamp + Send>,
     pub(crate) instance_id: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_matches_the_serialized_tag() {
+        for outcome in [
+            Outcome::Observed("ok".into()),
+            Outcome::Failed("no".into()),
+            Outcome::Unknown("lost".into()),
+        ] {
+            let value = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(value["status"], outcome.status());
+        }
+    }
 }

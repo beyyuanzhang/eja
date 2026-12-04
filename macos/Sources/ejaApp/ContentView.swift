@@ -111,7 +111,7 @@ struct ContentView: View {
                         agenda
                     }
 
-                    if !runningAjas.isEmpty {
+                    if !client.runningAjas.isEmpty {
                         runningAjasBar
                     }
 
@@ -244,10 +244,6 @@ struct ContentView: View {
         .padding(.vertical, 8)
     }
 
-    private var canInstallUpdate: Bool {
-        client.isReady && client.status == "idle" && !client.ajas.contains { $0.status == "running" }
-    }
-
     @ViewBuilder
     private func updateActionsRow(update: AppUpdate, errorMessage: String?) -> some View {
         if let errorMessage {
@@ -273,8 +269,8 @@ struct ContentView: View {
                 .font(.body)
         }
         .buttonStyle(ejaIconButtonStyle())
-        .disabled(!canInstallUpdate)
-        .help(canInstallUpdate ? "更新" : "连接且空闲后可更新")
+        .disabled(!client.canStopForUpdate)
+        .help(client.canStopForUpdate ? "更新" : "连接且空闲后可更新")
         Button {
             updater.openReleasePage(update)
         } label: {
@@ -380,13 +376,9 @@ struct ContentView: View {
         .padding(.horizontal, 8)
     }
 
-    private var runningAjas: [AjaSummaryDTO] {
-        client.ajas.filter { $0.status == "running" }
-    }
-
     private var runningAjasBar: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(runningAjas) { aja in
+            ForEach(client.runningAjas) { aja in
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)

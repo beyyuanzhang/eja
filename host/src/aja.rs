@@ -5,9 +5,10 @@ use crate::llm::{expire_tool_images, messages_bytes, msg_bytes, tool_messages, B
 use crate::runtime::EventSink;
 use crate::tool::{ToolExecution, ToolSpec};
 use eja_core::{Id, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,20 +16,36 @@ use std::thread::{self, JoinHandle};
 
 const MAX_HISTORY: usize = 32;
 const MAX_RUNNING_AJAS: usize = 4;
-const DEFAULT_AJA_MAX_STEPS: u32 = 24;
-const MAX_AJA_STEPS: u32 = 48;
 pub const MAX_TASK_TEXT_BYTES: usize = 8 * 1024;
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 
+#[derive(Deserialize)]
+pub struct DispatchRequest<'a> {
+    pub title: &'a str,
+    pub goal: &'a str,
+    pub context: Option<&'a str>,
+    pub max_steps: NonZeroU32,
+}
+
 pub type AjaToolRunner =
     Arc<dyn Fn(&str, &str, &Value, &Arc<AtomicBool>) -> ToolExecution + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AjaStatus {
+    Running,
+    Completed,
+    Exhausted,
+    Failed,
+    Cancelled,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AjaSummary {
     pub id: Id,
     pub title: String,
     pub goal: String,
-    pub status: String, // "running" | "completed" | "failed" | "cancelled"
+    pub status: AjaStatus,
     pub detail: String,
     pub step: u32,
     pub max_steps: u32,
@@ -43,7 +60,7 @@ pub struct AjaSpawnRequest {
     pub title: String,
     pub goal: String,
     pub context: Option<String>,
-    pub max_steps: Option<u64>,
+    pub max_steps: NonZeroU32,
     pub window_bytes: usize,
     pub provider: ProviderConfig,
     pub model: String,
@@ -92,7 +109,10 @@ impl AjaManager {
     }
 
     pub fn cancel(&self, id: Id) -> bool {
-        if self.get(id).is_some_and(|item| item.status == "running") {
+        if self
+            .get(id)
+            .is_some_and(|item| item.status == AjaStatus::Running)
+        {
             if let Some(worker) = self.workers.get(&id) {
                 worker.cancel.store(true, Ordering::Relaxed);
                 return true;
@@ -129,15 +149,12 @@ impl AjaManager {
         if msg_bytes(&prompt) > req.window_bytes {
             return Err("后台任务目标和上下文超过模型窗口，请缩短后重试。".into());
         }
-        let max_steps = req
-            .max_steps
-            .unwrap_or(u64::from(DEFAULT_AJA_MAX_STEPS))
-            .clamp(1, u64::from(MAX_AJA_STEPS)) as u32;
+        let max_steps = req.max_steps.get();
         let initial = AjaSummary {
             id,
             title: req.title.clone(),
             goal: req.goal.clone(),
-            status: "running".into(),
+            status: AjaStatus::Running,
             detail: "已启动".into(),
             step: 0,
             max_steps,
@@ -163,14 +180,19 @@ impl AjaManager {
                 let result = run_worker(id, max_steps, &req, prompt, &worker_cancel, progress);
                 let summary = update_record(&records, &req.emit, id, |task| {
                     let (status, detail, summary) = if worker_cancel.load(Ordering::Relaxed) {
-                        ("cancelled", "已取消", "任务已取消。".into())
+                        (AjaStatus::Cancelled, "已取消", "任务已取消。".into())
                     } else {
                         match result {
-                            Ok(text) => ("completed", "已返回报告", text),
-                            Err(error) => ("failed", "执行失败", error),
+                            Ok(Some(text)) => (AjaStatus::Completed, "已返回报告", text),
+                            Ok(None) => (
+                                AjaStatus::Exhausted,
+                                "步数用尽，未生成报告",
+                                format!("已用完 {max_steps} 次模型调用，未生成报告。此前调用的工具可能已经生效。"),
+                            ),
+                            Err(error) => (AjaStatus::Failed, "执行失败", error),
                         }
                     };
-                    task.status = status.into();
+                    task.status = status;
                     task.detail = detail.into();
                     task.finished_at = Some(Timestamp::now().as_unix());
                     task.summary = Some(truncate_utf8(&summary, MAX_SUMMARY_BYTES));
@@ -182,7 +204,7 @@ impl AjaManager {
         if summaries.len() == MAX_HISTORY {
             let oldest = summaries
                 .iter()
-                .position(|task| task.status != "running")
+                .position(|task| task.status != AjaStatus::Running)
                 .unwrap();
             let removed = summaries.remove(oldest);
             emit(json!({ "event": "aja_update_removed", "aja_id": removed.id }));
@@ -235,14 +257,8 @@ fn run_worker(
     prompt: Value,
     cancel: &Arc<AtomicBool>,
     progress: impl Fn(u32, String),
-) -> Result<String, String> {
-    let system = format!(
-        "你是 eja 派出的后台执行体（aja #{id}）。\n\
-        你的职责是在独立上下文中专注完成下方目标，使用可用工具实测验证，完成后直接给出简洁、准确的中文结果摘要（包含关键实测数据、修改的文件路径或命令结果，不要寒暄）。\n\
-        {}\n\
-        未经工具回执证实的外部动作不得声称已执行。",
-        req.system_preamble
-    );
+) -> Result<Option<String>, String> {
+    let system = crate::prompt::worker_prompt(id, &req.system_preamble);
     let history_budget = req.window_bytes - msg_bytes(&prompt);
     let mut history: VecDeque<Vec<Value>> = VecDeque::new();
 
@@ -269,7 +285,7 @@ fn run_worker(
             return if text.is_empty() {
                 Err("模型未返回任务结果。".into())
             } else {
-                Ok(text.into())
+                Ok(Some(text.into()))
             };
         }
 
@@ -308,7 +324,7 @@ fn run_worker(
             history.pop_front();
         }
     }
-    Err(format!("达到最大步数上限 ({max_steps})，任务未收敛。"))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -400,7 +416,7 @@ mod tests {
                 title: title.into(),
                 goal: goal.into(),
                 context: None,
-                max_steps: Some(u64::from(max_steps)),
+                max_steps: NonZeroU32::new(max_steps).expect("测试步数"),
                 provider,
                 model: "m".into(),
                 system_preamble: String::new(),
@@ -444,7 +460,7 @@ mod tests {
             .spawn(
                 1,
                 spawn_request(
-                    provider,
+                    provider.clone(),
                     "测试后台任务",
                     "运行 echo hi 并汇报",
                     4,
@@ -453,7 +469,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(spawned.id, 1);
-        assert_eq!(spawned.status, "running");
+        assert_eq!(spawned.status, AjaStatus::Running);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !done_flag.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
@@ -462,14 +478,41 @@ mod tests {
         assert!(done_flag.load(Ordering::Relaxed));
         let completions = mgr.drain_completions();
         assert_eq!(completions.len(), 1);
-        assert_eq!(completions[0].status, "completed");
+        assert_eq!(completions[0].status, AjaStatus::Completed);
         assert!(completions[0]
             .summary
             .as_deref()
             .unwrap()
             .contains("后台任务已完成"));
         let summary = mgr.get(1).unwrap();
-        assert_eq!(summary.status, "completed");
+        assert_eq!(summary.status, AjaStatus::Completed);
+
+        let mut exhausted = spawn_request(
+            provider,
+            "仅有一步的任务",
+            "运行 echo hi 并汇报",
+            1,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_runner = Arc::clone(&calls);
+        exhausted.tool_runner = Arc::new(move |_, _, _, _| {
+            calls_for_runner.fetch_add(1, Ordering::Relaxed);
+            Outcome::Observed("hi".into()).into()
+        });
+        mgr.spawn(2, exhausted).unwrap();
+        let result = mgr
+            .completion_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(result.status, AjaStatus::Exhausted);
+        assert_eq!(json!(result)["status"], "exhausted");
+        assert_eq!(result.detail, "步数用尽，未生成报告");
+        assert!(result
+            .summary
+            .unwrap()
+            .contains("此前调用的工具可能已经生效"));
     }
 
     #[test]
@@ -490,7 +533,7 @@ mod tests {
                 title: "blocked".into(),
                 goal: "blocked".into(),
                 context: None,
-                max_steps: Some(1),
+                max_steps: NonZeroU32::new(1).expect("测试步数"),
                 provider: provider.clone(),
                 model: "m".into(),
                 system_preamble: String::new(),
@@ -515,6 +558,8 @@ mod tests {
         mgr.stop();
         let cancelled = mgr.drain_completions();
         assert_eq!(cancelled.len(), MAX_RUNNING_AJAS);
-        assert!(cancelled.iter().all(|task| task.status == "cancelled"));
+        assert!(cancelled
+            .iter()
+            .all(|task| task.status == AjaStatus::Cancelled));
     }
 }

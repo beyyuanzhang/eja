@@ -1,4 +1,4 @@
-use crate::aja::{AjaManager, AjaSpawnRequest, MAX_TASK_TEXT_BYTES};
+use crate::aja::{AjaManager, AjaSpawnRequest, AjaStatus, DispatchRequest, MAX_TASK_TEXT_BYTES};
 use crate::config::{
     write_json_atomic, CapabilityConfig, CapabilityTransport, ConfigPatch, HostConfig,
     ProviderConfig, ProviderKind,
@@ -7,7 +7,7 @@ use crate::hands::{activity_label, format_local_unix, Hands, ANSWER_WITH_RECEIPT
 use crate::http::truncate_utf8;
 use crate::llm::{
     apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
-    HttpBrain, ToolCall, ToolOutput,
+    HttpBrain, ToolCall, ToolOutput, MIN_WINDOW_BYTES,
 };
 use crate::mcp::{CapabilityStatus, DiscoveredCapability};
 use crate::oauth::{spawn_oauth_flow, OAuthEvent};
@@ -313,11 +313,6 @@ impl HostRuntime {
         self.core_dir.path()
     }
 
-    /// Flag the command reader sets as soon as `cancel` arrives, even while a turn blocks.
-    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -331,7 +326,7 @@ impl HostRuntime {
         self.inbox = Some(inbox);
         self.emit_state(None);
         self.start_capability_discovery();
-        self.drain_turn_commands();
+        self.drain_commands(false);
         self.process_pending_turn();
         self.recall.warm(&self.eja);
         while !self.shutting_down && (!self.input_closed || self.discovery.is_some()) {
@@ -395,7 +390,8 @@ impl HostRuntime {
             }) => {
                 self.call_capability(id, capability, input, reply);
             }
-            Ok(HostCommand::Cancel) if !during_turn => self.cancel.store(false, Ordering::Relaxed),
+            Ok(HostCommand::Cancel) if during_turn => self.cancel.store(true, Ordering::Relaxed),
+            Ok(HostCommand::Cancel) => self.cancel.store(false, Ordering::Relaxed),
             Ok(HostCommand::History { before, limit }) => self.emit_history(before, limit, &reply),
             Ok(HostCommand::DismissWake { id }) => self.dismiss_wake(&id),
             Ok(HostCommand::CancelAja { id }) => {
@@ -415,7 +411,7 @@ impl HostRuntime {
             Ok(HostCommand::Shutdown { if_idle: true })
                 if during_turn
                     || self.ajas.with_summaries(|tasks| {
-                        tasks.iter().any(|task| task.status == "running")
+                        tasks.iter().any(|task| task.status == AjaStatus::Running)
                     })
                     || self
                         .frontend_calls
@@ -438,19 +434,23 @@ impl HostRuntime {
                     self.process_pending_turn();
                 }
             }
-            Ok(HostCommand::AjaFinished | HostCommand::Cancel) => {}
+            Ok(HostCommand::AjaFinished) => {}
             Ok(HostCommand::FromClient { .. }) => unreachable!("nested client command"),
             Err(err) => reply(json!({ "event": "error", "message": err })),
         }
     }
 
-    fn drain_turn_commands(&mut self) {
+    fn drain_commands(&mut self, during_turn: bool) {
         while !self.shutting_down {
             let Some(command) = self.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else {
                 break;
             };
-            self.handle_command(command, true);
+            self.handle_command(command, during_turn);
         }
+    }
+
+    fn drain_turn_commands(&mut self) {
+        self.drain_commands(true);
         if self.shutting_down {
             return;
         }
@@ -495,16 +495,24 @@ impl HostRuntime {
         }
         let mut recorded = false;
         for item in completions {
-            let (tag, outcome) = match item.status.as_str() {
+            let (tag, outcome) = match item.status {
                 // Observed means that dispatch delivered a report. The report itself
                 // is a model claim, so it never becomes a tool receipt.
-                "completed" => ("完成", Outcome::Observed(String::new())),
-                "cancelled" => ("已取消", Outcome::Failed("后台执行体已取消".into())),
-                _ => ("失败", Outcome::Failed("后台执行体未返回报告".into())),
+                AjaStatus::Completed => ("完成", Outcome::Observed(String::new())),
+                AjaStatus::Cancelled => ("已取消", Outcome::Failed("后台执行体已取消".into())),
+                AjaStatus::Exhausted => ("步数用尽", Outcome::Failed(item.detail.clone())),
+                AjaStatus::Running | AjaStatus::Failed => {
+                    ("失败", Outcome::Failed("后台执行体未返回报告".into()))
+                }
             };
             let summary = item.summary.as_deref().unwrap_or_default();
+            let report_note = if item.status == AjaStatus::Completed {
+                "执行体自述，外部行动需要工具核验。\n"
+            } else {
+                ""
+            };
             let notice = format!(
-                "[aja #{} {tag}] {}\n执行体自述，外部行动需要工具核验。\n{summary}",
+                "[aja #{} {tag}] {}\n{report_note}{summary}",
                 item.id, item.title,
             );
             match state::record_aja_completion(&self.eja, item.id, outcome, &notice) {
@@ -519,14 +527,16 @@ impl HostRuntime {
     }
 
     fn dispatch_aja(&mut self, args: &Value) -> eja_core::Result<ToolOutput> {
-        let title = args["title"].as_str().unwrap_or("").trim();
-        let goal = args["goal"].as_str().unwrap_or("").trim();
+        let request = DispatchRequest::deserialize(args)
+            .map_err(|err| eja_core::Error::Invalid(format!("dispatch 参数无效：{err}")))?;
+        let title = request.title.trim();
+        let goal = request.goal.trim();
         if title.is_empty() || goal.is_empty() {
             return Err(eja_core::Error::Invalid(
                 "dispatch 需要非空的 title 和 goal".into(),
             ));
         }
-        let context = args["context"].as_str().unwrap_or("").trim();
+        let context = request.context.unwrap_or_default().trim();
         if title.len() > 256 || goal.len() + context.len() > MAX_TASK_TEXT_BYTES {
             return Err(eja_core::Error::Invalid("后台任务标题或上下文过长".into()));
         }
@@ -603,7 +613,7 @@ impl HostRuntime {
                 title: title.to_string(),
                 goal: goal.to_string(),
                 context: (!context.is_empty()).then(|| context.to_string()),
-                max_steps: args["max_steps"].as_u64(),
+                max_steps: request.max_steps,
                 window_bytes: self.config.window_max_bytes(),
                 provider,
                 model,
@@ -665,7 +675,7 @@ impl HostRuntime {
     }
 
     pub fn process_pending_turn(&mut self) {
-        while !self.shutting_down && self.discovery.is_none() {
+        while !self.shutting_down {
             match state::next_trigger(&self.eja) {
                 Ok(Some((id, source))) => {
                     let completed = self.run_turn(source != Source::Person, id);
@@ -1215,10 +1225,12 @@ impl HostRuntime {
                 return Err((true, "请先在设置中配置可用的 LLM Provider 与主模型".into()));
             };
             let (provider, model) = (provider.clone(), model.to_string());
-            if window_max_bytes < 256 {
+            if window_max_bytes < MIN_WINDOW_BYTES {
                 return Err((
                     true,
-                    "上下文窗口至少需要 256 字节。请调整设置，当前请求已保留。".into(),
+                    format!(
+                        "上下文窗口至少需要 {MIN_WINDOW_BYTES} 字节。请调整设置，当前请求已保留。"
+                    ),
                 ));
             }
             let head = self
@@ -1247,29 +1259,19 @@ impl HostRuntime {
             }
         };
         let data_dir_str = self.data_dir.path().display().to_string();
-        let resources_line = self
-            .resources_dir
-            .as_ref()
-            .map(|dir| format!("\n只读协议与模板参考：{}", dir.display()))
-            .unwrap_or_default();
         let local_now = self
             .eja
             .now()
             .ok()
-            .map(|ts| format!("（当前本地时间：{}）", format_local_unix(ts.as_unix())))
-            .unwrap_or_default();
-        let system = format!(
-            "你是 eja，一个持续存在的自我同一性主体。\n\
-            内核版本：{KERNEL_VERSION}（协议 v{PROTOCOL_VERSION}）{resources_line}\n\
-            数据目录：{data_dir_str}\n\
-            能力配置：{data_dir_str}/capabilities.json（支持 exec 本地插件、stdio 与 http MCP，变更自动热加载；宿主为每个能力注入 EJA_CAPABILITY_ID 与私有目录 EJA_CAPABILITY_DATA_DIR，前端通过 HostClient 的 callCapability / capabilityChanged / isCapabilityEnabled 经宿主网关消费能力，不得绕开宿主直读能力私有数据文件）\n\
-            本地时区：{}{local_now}\n\n\
-            前置消息是主体日志。历史工具记录有 details_omitted 时，用 read 按该条记录的 id 读取参数或回执原文。旧日志滑出窗口后折叠为活跃挂念与未决未知；更早的细节可用 search 查找。跨回合约定、长期偏好与待办须通过 keep 保持。\n\
-            最后一条用户消息、定时提醒、检查命中或后台任务结果触发本回合。不调工具时的文本回复会发送给人；定时或守望检查未满足触发条件时回复留空以保持沉默，不要播报“仍为空/未就绪”。\n\
-            【对话与工作分离】你负责与人即时对话、维护挂念与编排决策。凡是耗时较长或多步骤的工作（改/写代码、编译构建、运行 apply.sh、多源行情/网页抓取、批量处理等），不要在当前回合串行卡住，请立即调用 dispatch 派发给后台执行体（aja）并行处理，并立刻向人回复当前进度；aja 会在独立上下文中完成并自动把结论回传给你（[aja #id 完成]）。用 aja_status 查看后台任务，用 aja_cancel 中止。\n\
-            工具回执记录工具返回的内容。区分实测、失败、未知与推断；未经工具回执证实的外部动作不得声称已执行。若要宣告检查通过，请引用对应规则的命中记录。",
-            self.local_tz
-        );
+            .map(|ts| format_local_unix(ts.as_unix()));
+        let system = crate::prompt::executive_prompt(crate::prompt::Grounding {
+            kernel_version: KERNEL_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            resources_dir: self.resources_dir.as_deref(),
+            data_dir: &data_dir_str,
+            local_tz: &self.local_tz,
+            local_now: local_now.as_deref(),
+        });
 
         let mut completed = false;
         let mut fatal_error: Option<String> = None;
@@ -1669,9 +1671,19 @@ fn build_stream(entries: &[Entry], proactive_replies: &HashSet<Id>) -> Vec<Strea
             Fact::Acted { capability, input } if capability != recall::CHANGE => {
                 let receipt = returns.get(&entry.id).copied();
                 let (status, prefix, detail) = match receipt.map(|(_, outcome)| outcome) {
-                    Some(Outcome::Observed(text)) => ("observed", "", Some(text)),
-                    Some(Outcome::Failed(text)) => ("failed", "失败: ", Some(text)),
-                    Some(Outcome::Unknown(text)) => ("unknown", "未知: ", Some(text)),
+                    Some(outcome) => {
+                        let prefix = match outcome {
+                            Outcome::Observed(_) => "",
+                            Outcome::Failed(_) => "失败: ",
+                            Outcome::Unknown(_) => "未知: ",
+                        };
+                        let text = match outcome {
+                            Outcome::Observed(text)
+                            | Outcome::Failed(text)
+                            | Outcome::Unknown(text) => text,
+                        };
+                        (outcome.status(), prefix, Some(text))
+                    }
                     None => ("pending", "", None),
                 };
                 let label = match capability.as_str() {
@@ -2403,7 +2415,7 @@ for line in sys.stdin:
         host.save_config(configured(vec![]));
 
         let ToolOutput::Value(dispatched) = host
-            .dispatch_aja(&json!({"title": "check", "goal": "verify"}))
+            .dispatch_aja(&json!({"title": "check", "goal": "verify", "max_steps": 1}))
             .unwrap()
         else {
             panic!("expected dispatch result");
@@ -2436,8 +2448,33 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn cancel_queued_before_the_first_turn_does_not_cancel_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Arc::new(MockBrain {
+            judge_calls: AtomicUsize::new(0),
+            mode: "chat",
+        });
+        let mut host =
+            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
+                .unwrap();
+        host.save_config(configured(vec![]));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(HostCommand::Cancel)).unwrap();
+        tx.send(Ok(HostCommand::Send {
+            text: "你好".into(),
+        }))
+        .unwrap();
+        tx.send(Ok(HostCommand::InputClosed)).unwrap();
+
+        host.run(tx, rx).unwrap();
+
+        assert_eq!(brain.judge_calls.load(Ordering::SeqCst), 1);
+        assert!(host.snapshot().stream.iter().any(|item| item.kind == "eja"));
+    }
+
+    #[test]
     fn mid_turn_messages_are_recorded_at_once_and_cancel_settles_the_turn() {
-        type Inject = (mpsc::Sender<Result<HostCommand, String>>, Arc<AtomicBool>);
+        type Inject = mpsc::Sender<Result<HostCommand, String>>;
         struct CancellingBrain(Mutex<Option<Inject>>, AtomicUsize);
         impl Brain for CancellingBrain {
             fn complete(
@@ -2449,13 +2486,12 @@ for line in sys.stdin:
                 _: &[ToolSpec],
             ) -> Result<ModelReply, String> {
                 self.1.fetch_add(1, Ordering::SeqCst);
-                if let Some((send, cancel)) = self.0.lock().unwrap().take() {
+                if let Some(send) = self.0.lock().unwrap().take() {
                     send.send(Ok(HostCommand::Send {
                         text: "补充".into(),
                     }))
                     .unwrap();
                     send.send(Ok(HostCommand::Cancel)).unwrap();
-                    cancel.store(true, Ordering::Relaxed);
                     return Ok(tool_reply("a1", "shell", json!({"command": "echo never"})));
                 }
                 Ok(text_reply("收到补充"))
@@ -2473,7 +2509,7 @@ for line in sys.stdin:
                 .unwrap();
         rt.save_config(configured(vec![CapabilityConfig::builtin_shell()]));
         let (tx, rx) = mpsc::channel();
-        *brain.0.lock().unwrap() = Some((tx, rt.cancel_handle()));
+        *brain.0.lock().unwrap() = Some(tx);
         rt.inbox = Some(rx);
         rt.handle_user_message("第一条");
 
@@ -3943,6 +3979,8 @@ for line in sys.stdin:
         assert_eq!(normalize_reply_text("（保持沉默）", true), "");
         assert_eq!(normalize_reply_text("silent", true), "");
         assert_eq!(normalize_reply_text("提醒内容", true), "提醒内容");
+        assert_eq!(normalize_reply_text("仍为空", true), "仍为空");
+        assert_eq!(normalize_reply_text("未就绪", true), "未就绪");
     }
 
     #[cfg(target_os = "macos")]
@@ -3962,7 +4000,7 @@ for line in sys.stdin:
                 guard: Some(watch::WakeGuard {
                     checker: name,
                     interval_seconds: 1,
-                    remaining: 1,
+                    remaining: Some(1),
                 }),
             });
         }

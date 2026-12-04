@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import OSLog
 import UserNotifications
 
 public struct ProviderConfigDTO: Codable, Equatable, Identifiable, Sendable {
@@ -319,6 +320,7 @@ private struct HistoryEventDTO: Decodable {
 public final class HostClient: ObservableObject {
     private static let protocolVersion = 3
     private static let maxStreamItems = 1000
+    private nonisolated static let notificationLog = Logger(subsystem: "ai.eja.app", category: "notifications")
 
     private enum IdleShutdown {
         case waiting
@@ -375,7 +377,13 @@ public final class HostClient: ObservableObject {
 
     init(hostExecutableURL: URL?, dataDir: URL?, useDaemon: Bool?, expectedHostVersion: String?) {
         if Bundle.main.bundleURL.pathExtension == "app" {
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+                if let error {
+                    Self.notificationLog.error("通知授权请求失败：\(error.localizedDescription, privacy: .public)")
+                } else if !granted {
+                    Self.notificationLog.notice("系统未授权 eja 发送通知")
+                }
+            }
         }
         let resolvedHost = hostExecutableURL ?? Self.resolveHostExecutable()
         let resolvedDataDir = dataDir ?? ProcessInfo.processInfo.environment["eja_DATA_DIR"]
@@ -414,14 +422,26 @@ public final class HostClient: ObservableObject {
         socketReadHandle = nil
     }
 
+    public var runningAjas: [AjaSummaryDTO] {
+        ajas.filter { $0.status == "running" }
+    }
+
+    public var canStopForUpdate: Bool {
+        isReady && status == "idle" && runningAjas.isEmpty
+    }
+
     public func stopForUpdate() async -> Bool {
-        guard isReady, status == "idle", !ajas.contains(where: { $0.status == "running" }) else { return false }
+        guard canStopForUpdate else { return false }
         guard isDaemonMode else { return true }
         return await stopIdleDaemon()
     }
 
     private func stopIdleDaemon() async -> Bool {
-        guard idleShutdown == nil else { return false }
+        let socketPath = daemonSocketPath
+        let lockPath = (socketPath as NSString).deletingLastPathComponent + "/host.handoff.lock"
+        let lock = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0o600)
+        guard lock >= 0 else { return false }
+        defer { Darwin.close(lock) }
         guard sendCommand(["cmd": "shutdown", "if_idle": true]) else { return false }
         let token = connectionToken
         idleShutdown = .waiting
@@ -434,7 +454,7 @@ public final class HostClient: ObservableObject {
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         while connectionToken == token && idleShutdown == .waiting && !Task.isCancelled {
-            if stdinHandle == nil && !FileManager.default.fileExists(atPath: daemonSocketPath) {
+            if stdinHandle == nil && !FileManager.default.fileExists(atPath: socketPath) {
                 return true
             }
             guard ProcessInfo.processInfo.systemUptime < deadline else { break }
@@ -989,7 +1009,11 @@ public final class HostClient: ObservableObject {
                 content.body = body
                 content.sound = .default
                 let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                UNUserNotificationCenter.current().add(req)
+                UNUserNotificationCenter.current().add(req) { error in
+                    if let error {
+                        Self.notificationLog.error("系统拒绝通知请求：\(error.localizedDescription, privacy: .public)")
+                    }
+                }
             }
         default:
             break

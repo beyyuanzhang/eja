@@ -7,7 +7,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -96,7 +96,6 @@ impl DaemonHub {
         self: &Arc<Self>,
         sock_path: &Path,
         tx: Sender<Result<HostCommand, String>>,
-        cancel: Arc<AtomicBool>,
     ) -> Result<SocketGuard, String> {
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent).map_err(|err| format!("创建 socket 目录失败: {err}"))?;
@@ -158,12 +157,10 @@ impl DaemonHub {
                 });
                 let client_hub = Arc::clone(&hub);
                 let client_tx = tx.clone();
-                let client_cancel = Arc::clone(&cancel);
                 thread::spawn(move || {
                     crate::read_commands(
                         BufReader::new(reader_stream),
                         &client_tx,
-                        &client_cancel,
                         Some(client_id),
                     );
                     client_hub.remove_client(client_id);
@@ -180,12 +177,81 @@ mod tests {
     use super::*;
     use crate::runtime::HostRuntime;
     use std::io::BufRead;
+    use std::sync::atomic::AtomicBool;
 
+    #[track_caller]
     fn read_json_line(reader: &mut BufReader<UnixStream>) -> Value {
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line).expect("read line");
-        assert!(bytes > 0, "expected non-empty json line");
-        serde_json::from_str(&line).expect("valid json")
+        use std::os::fd::AsRawFd;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // macOS SO_RCVTIMEO does not wake a blocked unix-socket read, so wait with poll.
+        let _ = reader.get_mut().set_read_timeout(None);
+        let mut line = Vec::new();
+        loop {
+            if let Some(value) = take_buffered_line(reader, &mut line) {
+                return value;
+            }
+            wait_until_readable(reader.get_ref().as_raw_fd(), deadline);
+            let _ = reader
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(50)));
+            match reader.fill_buf() {
+                Ok([]) => panic!("expected non-empty json line"),
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => panic!("read line: {err}"),
+            }
+            let _ = reader.get_mut().set_read_timeout(None);
+        }
+    }
+
+    fn take_buffered_line(reader: &mut BufReader<UnixStream>, line: &mut Vec<u8>) -> Option<Value> {
+        let (chunk, finished) = {
+            let buffered = reader.buffer();
+            if buffered.is_empty() {
+                return None;
+            }
+            let end = buffered.iter().position(|byte| *byte == b'\n');
+            let consumed = end.map(|index| index + 1).unwrap_or(buffered.len());
+            (buffered[..consumed].to_vec(), end.is_some())
+        };
+        reader.consume(chunk.len());
+        line.extend_from_slice(&chunk);
+        if !finished {
+            return None;
+        }
+        let text = String::from_utf8(std::mem::take(line)).expect("utf8");
+        Some(serde_json::from_str(text.trim_end()).expect("valid json"))
+    }
+
+    fn wait_until_readable(fd: i32, deadline: std::time::Instant) {
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for json line");
+            }
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut fds = [libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, millis) };
+            if rc > 0 {
+                return;
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    panic!("poll failed: {err}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -206,13 +272,14 @@ mod tests {
                 &self,
                 _: &ProviderConfig,
                 _: &str,
-                system: &str,
+                _: &str,
                 _: &[Value],
-                _: &[ToolSpec],
+                tools: &[ToolSpec],
             ) -> Result<ModelReply, String> {
-                let worker = system.starts_with("你是 eja 派出的后台执行体");
+                let worker = !tools.iter().any(|tool| tool.name == "dispatch");
                 if !worker && !self.dispatched.swap(true, Ordering::Relaxed) {
-                    let args = json!({"title":"background", "goal":"verify progress"});
+                    let args =
+                        json!({"title":"background", "goal":"verify progress", "max_steps":2});
                     return Ok(ModelReply {
                         text: String::new(),
                         message: json!({"role":"assistant", "content":null, "tool_calls":[{
@@ -257,17 +324,12 @@ mod tests {
         runtime.set_targeted_sink(hub.targeted_sink());
         let path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
-        let guard = hub
-            .serve(&path, tx.clone(), runtime.cancel_handle())
-            .unwrap();
+        let guard = hub.serve(&path, tx.clone()).unwrap();
         let runner = thread::spawn(move || {
             let _guard = guard;
             runtime.run(tx, rx).unwrap();
         });
         let mut first = UnixStream::connect(&path).unwrap();
-        first
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut initial = BufReader::new(first.try_clone().unwrap());
         assert_eq!(read_json_line(&mut initial)["event"], "state");
         let config = serde_json::json!({
@@ -291,9 +353,6 @@ mod tests {
         );
 
         let mut second = UnixStream::connect(&path).unwrap();
-        second
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut events = BufReader::new(second.try_clone().unwrap());
         let state = read_json_line(&mut events);
         assert_eq!(state["status"], "thinking");
@@ -306,28 +365,49 @@ mod tests {
     }
 
     #[test]
-    fn slow_mcp_discovery_keeps_history_available() {
+    fn slow_mcp_discovery_keeps_history_and_new_turns_available() {
         use serde_json::json;
         use std::net::TcpListener;
 
+        use crate::config::ProviderConfig;
+        use crate::llm::{Brain, ModelReply};
+        use crate::tool::ToolSpec;
+
+        struct UnavailableModel;
+        impl Brain for UnavailableModel {
+            fn complete(
+                &self,
+                _: &ProviderConfig,
+                _: &str,
+                _: &str,
+                _: &[Value],
+                _: &[ToolSpec],
+            ) -> Result<ModelReply, String> {
+                Err("模型不可用".into())
+            }
+            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let hub = DaemonHub::new();
-        let mut runtime = HostRuntime::open(tmp.path().join("data"), hub.event_sink()).unwrap();
+        let mut runtime = HostRuntime::open_with_brain(
+            tmp.path().join("data"),
+            Arc::new(UnavailableModel),
+            hub.event_sink(),
+        )
+        .unwrap();
         runtime.set_targeted_sink(hub.targeted_sink());
         let path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
-        let guard = hub
-            .serve(&path, tx.clone(), runtime.cancel_handle())
-            .unwrap();
+        let guard = hub.serve(&path, tx.clone()).unwrap();
         let runner = thread::spawn(move || {
             let _guard = guard;
             runtime.run(tx, rx).unwrap();
         });
         let connect = || {
             let stream = UnixStream::connect(&path).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
             let mut reader = BufReader::new(stream);
             assert_eq!(read_json_line(&mut reader)["event"], "state");
             reader
@@ -353,6 +433,15 @@ mod tests {
         assert_eq!(read_json_line(&mut second)["event"], "state");
         writeln!(second.get_mut(), "{{\"cmd\":\"history\",\"before\":1}}").unwrap();
         assert_eq!(read_json_line(&mut second)["event"], "history");
+
+        writeln!(
+            second.get_mut(),
+            "{{\"cmd\":\"send\",\"text\":\"new turn\"}}"
+        )
+        .unwrap();
+        assert_eq!(read_json_line(&mut second)["status"], "thinking");
+        assert_eq!(read_json_line(&mut second)["event"], "error");
+        assert_eq!(read_json_line(&mut second)["status"], "idle");
 
         let body = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","tools":[]}}"#;
         write!(remote, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -406,8 +495,7 @@ mod tests {
         runtime.set_targeted_sink(hub.targeted_sink());
         let sock_path = runtime.core_dir_path().join("host.sock");
         let (tx, rx) = mpsc::channel();
-        let cancel = runtime.cancel_handle();
-        let guard = hub.serve(&sock_path, tx.clone(), cancel).unwrap();
+        let guard = hub.serve(&sock_path, tx.clone()).unwrap();
 
         let runner = thread::spawn(move || {
             let _guard = guard;
@@ -415,13 +503,11 @@ mod tests {
         });
 
         let mut c1 = UnixStream::connect(&sock_path).unwrap();
-        c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r1 = BufReader::new(c1.try_clone().unwrap());
         let s1 = read_json_line(&mut r1);
         assert_eq!(s1["event"], "state");
 
         let mut c2 = UnixStream::connect(&sock_path).unwrap();
-        c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r2 = BufReader::new(c2.try_clone().unwrap());
         let s2 = read_json_line(&mut r2);
         assert_eq!(s2["event"], "state");

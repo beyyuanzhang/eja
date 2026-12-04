@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 pub const WINDOW_MAX_BYTES: usize = 256 * 1024;
+pub const MIN_WINDOW_BYTES: usize = 256;
 const TOOL_IMAGE_CONTEXT: &str = "图像来自工具调用 ";
 
 #[derive(Debug, Clone)]
@@ -601,7 +602,7 @@ fn bound_entry_message(entry: &Entry, message: Value, budget: usize) -> Value {
     let raw = message["content"].as_str().unwrap_or("");
     let suffix = match &entry.fact {
         Fact::Returned { outcome, .. } => {
-            let status = outcome_status(outcome);
+            let status = outcome.status();
             format!(" [status={status}; truncated; read fact {}]", entry.id)
         }
         _ => format!(" [truncated; read fact {}]", entry.id),
@@ -706,14 +707,6 @@ fn render_anchor_header(eja: &eja, anchor: Id, budget: usize) -> eja_core::Resul
     Ok(Some(user_message(rendered)))
 }
 
-fn outcome_status(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Outcome::Observed(_) => "observed",
-        Outcome::Failed(_) => "failed",
-        Outcome::Unknown(_) => "unknown",
-    }
-}
-
 fn render_entry(entry: &Entry, historical: bool) -> eja_core::Result<Value> {
     let fact = match &entry.fact {
         Fact::Said { text } => return Ok(json!({ "role": "assistant", "content": text })),
@@ -721,7 +714,7 @@ fn render_entry(entry: &Entry, historical: bool) -> eja_core::Result<Value> {
             json!({ "kind": "acted", "capability": capability })
         }
         Fact::Returned { action, outcome } if historical => {
-            json!({ "kind": "returned", "action": action, "outcome": { "status": outcome_status(outcome) } })
+            json!({ "kind": "returned", "action": action, "outcome": { "status": outcome.status() } })
         }
         _ => return Ok(user_message(serde_json::to_string(entry)?)),
     };

@@ -1,12 +1,24 @@
 import AppKit
 import ejaClient
 import SwiftUI
+import UserNotifications
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var onTerminate: (() -> Void)?
     var reopenWindow: (() -> Void)?
     let safeMode = ProcessInfo.processInfo.environment["eja_SAFE_MODE"] == "1"
     private var uiWatch: DispatchSourceFileSystemObject?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -61,12 +73,8 @@ struct ejaApp: App {
         return CGSize(width: screen.width * 0.5, height: screen.height * 0.65)
     }
 
-    private var runningAjas: [AjaSummaryDTO] {
-        client.ajas.filter { $0.status == "running" }
-    }
-
     private var isMenuBarActive: Bool {
-        client.status != "idle" || !runningAjas.isEmpty
+        client.status != "idle" || !client.runningAjas.isEmpty
     }
 
     var body: some Scene {
@@ -113,10 +121,10 @@ struct ejaApp: App {
 
         MenuBarExtra {
             Text(client.isReady ? "eja · \(client.statusDetail)" : client.errorBanner ?? "eja · 连接中…")
-            if !runningAjas.isEmpty {
+            if !client.runningAjas.isEmpty {
                 Divider()
-                Text("后台任务（\(runningAjas.count)）")
-                ForEach(runningAjas) { aja in
+                Text("后台任务（\(client.runningAjas.count)）")
+                ForEach(client.runningAjas) { aja in
                     Menu("\(aja.title) · \(aja.detail)") {
                         Button("中止任务") {
                             client.cancelAja(id: aja.id)
@@ -146,8 +154,8 @@ struct ejaApp: App {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: isMenuBarActive ? "sparkle" : "circle.inset.filled")
-                if !runningAjas.isEmpty {
-                    Text("\(runningAjas.count)")
+                if !client.runningAjas.isEmpty {
+                    Text("\(client.runningAjas.count)")
                 }
             }
         }

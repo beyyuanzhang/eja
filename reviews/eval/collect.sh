@@ -141,7 +141,7 @@ q "SELECT printf('### #%d · %s · %s', id, datetime(at, 'unixepoch', 'localtime
   echo "## 待执行唤醒"
   echo
   echo '```json'
-  q "SELECT json_extract(value, '$.wakes') FROM host_meta WHERE key = 'host.state';"
+  q "SELECT coalesce((SELECT json(value) FROM host_meta WHERE key = 'host.wakes'), '[]');"
   echo '```'
   echo
   echo "## 检查点"

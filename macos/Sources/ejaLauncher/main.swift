@@ -1,14 +1,8 @@
 import AppKit
+import ejaDigest
 import CoreGraphics
-import CryptoKit
 import Darwin
 import Foundation
-
-private func binaryDigest(at url: URL) -> String? {
-    (try? Data(contentsOf: url, options: .mappedIfSafe)).map {
-        SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
-    }
-}
 
 private func resolveDataDir() -> URL {
     let args = CommandLine.arguments
@@ -86,7 +80,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--update-health"),
 
 let safeMode = isSafeModeRequested()
 setenv("eja_SAFE_MODE", safeMode ? "1" : "0", 1)
-if let factoryDigest = binaryDigest(at: factoryDylib) {
+if let factoryDigest = FileDigest.sha256Hex(ofFile: factoryDylib) {
     if let prepareScript, fm.isExecutableFile(atPath: prepareScript.path) {
         let cache = uiDir.appendingPathComponent(".eja-ui-\(factoryDigest).dylib")
         setenv("eja_UI_CACHE", cache.path, 1)
@@ -95,7 +89,7 @@ if let factoryDigest = binaryDigest(at: factoryDylib) {
         try? fm.removeItem(at: bootMarker)
         if !safeMode {
             if fm.fileExists(atPath: uiDir.appendingPathComponent(".custom-ui").path),
-               let digest = binaryDigest(at: cache) {
+               let digest = FileDigest.sha256Hex(ofFile: cache) {
                 if previousBoot == "launching:\(digest)" {
                     setFallbackReason("上次启动自定义界面时异常退出，本次使用出厂界面。")
                 } else {

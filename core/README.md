@@ -10,16 +10,7 @@ A single event log holds the history of one EJA instance. Each model call handle
 
 `eja-core` is a small, self-contained Rust crate. It has no machine-learning, vector-search, scheduling, or user-interface dependencies. An application opens an identity with `eja::open(path)`, decides when to wake it and which actions to authorize, and uses the core's atomic operations to read and write its history. See `examples/loop.rs` for an offline example.
 
-- **A permanent, time-ordered history:** Every `Entry` has a non-decreasing physical timestamp (`at: Timestamp`). SQLite stores Unix seconds; JSON uses RFC 3339 UTC. Tests and simulations can inject a clock with `with_clock`, and `now()` returns the current monotonic physical time. The log records six flat fact types: `Noticed`, `Said`, `Kept`, `Released`, `Acted`, and `Returned`.
-- **Atomic operations and transactions:**
-  - `transaction(|tx| ...)` opens an exclusive SQLite `IMMEDIATE` transaction. It can atomically write facts and key-value metadata (`get_meta` / `set_meta`), without imposing application-specific meaning on that metadata.
-  - `notice(source, text)` records a person's words, a world event, or a clock signal.
-  - `say(text)` records EJA's reply.
-  - `keep(concern, text)` and `release(concern)` open and close ongoing concerns. A transaction can use `release_with_witness` to link a concern's closure to an existing fact.
-  - `act(revision, capability, input)` checks the log revision using compare-and-swap, records the action, and then returns a `Call`. The host is responsible for authorizing the capability.
-  - `finish(action, outcome)` records the result. Replaying the same receipt is idempotent; an `Unknown` result can only be finalized once. Each fact is limited to 64 KiB. Larger receipts are truncated while preserving their original byte count and SHA-256 hash.
-- **Read-only queries:** `revision()`, `read(id)`, `evidence(id)`, `evidence_at(id, revision)`, `entries_after(after, through)`, `recent(limit)`, `concerns(revision)`, and `unfinished_actions()` do not write to the log.
-- **Errors:** `Error` has three variants: `Conflict` (revision race), `Invalid` (a structural, reference, or state-machine invariant was violated), and `Storage`.
+See [`Fact`, `Entry`, `Outcome`, and `Error`](src/lib.rs) for the data types and the [core API implementation](src/journal.rs) for the operations. `cargo doc -p eja-core --no-deps` builds API reference pages from those definitions. The host authorizes actions and interprets application metadata. Facts and associated metadata can commit together, which lets the host resume processing without replaying a settled action.
 
 Full-history keyword and semantic search are provided by the separate `eja-memory` crate in `../memory`. It depends only on `eja-core`'s public read-only API.
 
@@ -31,6 +22,8 @@ During ordinary search, the host learns useful search cues from existing `Acted`
 cargo test -p eja-core --all-targets
 cargo run -p eja-core --example loop
 ```
+
+The [core integration tests](tests/subject.rs) exercise timestamp ordering, the fact byte budget, competing writers, and receipt settlement.
 
 Long-running checks cover four generations of search updates across restarts. Offline replay also checks that degraded candidates are rejected and retrieval stays bounded as history grows. On the same log, evaluation compares an inherited version with the original query and records the first request that surfaces a held-out receipt, the number of model calls, and answer correctness.
 

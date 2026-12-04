@@ -13,7 +13,12 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "ejaDigest",
+            path: "Sources/ejaDigest"
+        ),
+        .target(
             name: "ejaClient",
+            dependencies: ["ejaDigest"],
             path: "Sources/ejaClient"
         ),
         .target(
@@ -23,6 +28,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "ejaLauncher",
+            dependencies: ["ejaDigest"],
             path: "Sources/ejaLauncher"
         ),
         .testTarget(

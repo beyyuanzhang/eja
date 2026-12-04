@@ -7,8 +7,10 @@ use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::watch::{self, WakeAlarm, WakeGuard};
 use crate::tool::{ToolExecution, ToolSpec, ToolTarget};
 use eja_core::{eja, Call, Outcome};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 
 pub const ANSWER_WITH_RECEIPT: &str = "answer_with_receipt";
 
@@ -97,7 +99,7 @@ impl Hands {
         self.capabilities.prepare_generation(capability, generation)
     }
 
-    pub fn tools(&self, receipt_answer: bool) -> Vec<ToolSpec> {
+    pub(crate) fn builtin_tools(receipt_answer: bool) -> Vec<ToolSpec> {
         let mut specs = vec![
             builtin_spec(
                 "keep",
@@ -158,9 +160,10 @@ impl Hands {
                         "delay_seconds": { "type": "integer", "minimum": 0, "description": "正整数为延迟/轮询秒数；0 表示取消匹配 reason 或 guard_tool 的预约" },
                         "reason": { "type": "string" },
                         "guard_tool": { "type": "string", "description": "可选：规则名称。未命中则按 delay_seconds 间隔复查。" },
-                        "max_checks": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 60 }
+                        "max_checks": { "type": "integer", "minimum": 1, "description": "可选：复查次数。省略则持续到命中或取消。" }
                     },
-                    "required": ["delay_seconds", "reason"]
+                    "required": ["delay_seconds", "reason"],
+                    "additionalProperties": false
                 }),
                 ToolTarget::Host,
             ),
@@ -183,16 +186,16 @@ impl Hands {
             ),
             builtin_spec(
                 "dispatch",
-                "派发一个独立的后台执行体（aja）并行处理耗时或多步骤工作（如修改代码、编译构建、运行 apply.sh、多源数据抓取与分析）。立即返回 aja_id，绝不阻塞当前对话；任务完成后会自动回传结果。",
+                "派发一个独立的后台执行体（aja）并行处理耗时或多步骤工作（如修改代码、编译构建、运行 apply.sh、多源数据抓取与分析）。立即返回 aja_id，绝不阻塞当前对话。任务完成后会自动回传结果。",
                 json!({
                     "type": "object",
                     "properties": {
                         "title": { "type": "string", "description": "简短任务标题（10-20字）" },
                         "goal": { "type": "string", "description": "清晰、可独立执行的任务目标与验收要求" },
                         "context": { "type": "string", "description": "可选：必要的背景信息、文件路径或用户偏好" },
-                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 48, "default": 24 }
+                        "max_steps": { "type": "integer", "minimum": 1, "description": "按任务分配的模型调用次数上限" }
                     },
-                    "required": ["title", "goal"]
+                    "required": ["title", "goal", "max_steps"]
                 }),
                 ToolTarget::Kernel,
             ),
@@ -237,6 +240,11 @@ impl Hands {
                 ToolTarget::Kernel,
             ));
         }
+        specs
+    }
+
+    pub fn tools(&self, receipt_answer: bool) -> Vec<ToolSpec> {
+        let mut specs = Self::builtin_tools(receipt_answer);
         self.append_capability_tools(&mut specs);
         specs
     }
@@ -304,56 +312,36 @@ impl Hands {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeRequest<'a> {
+    delay_seconds: u64,
+    reason: &'a str,
+    guard_tool: Option<&'a str>,
+    max_checks: Option<NonZeroU64>,
+}
+
 fn execute_wake(eja: &eja, call_id: eja_core::Id, input: &Value) -> Outcome {
     let result = (|| {
         let invalid = |message: &str| eja_core::Error::Invalid(message.into());
-        let delay = input["delay_seconds"]
-            .as_i64()
-            .filter(|delay| *delay >= 0)
-            .ok_or_else(|| invalid("wake 需要非负整数 delay_seconds（0 表示取消匹配预约）"))?;
-        let reason = input["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .ok_or_else(|| invalid("wake 需要非空 reason"))?;
-        if input.as_object().is_some_and(|args| {
-            args.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "delay_seconds" | "reason" | "guard_tool" | "max_checks"
-                )
-            })
-        }) {
-            return Err(invalid(
-                "wake 仅接受 delay_seconds、reason、guard_tool 与 max_checks",
-            ));
+        let request = WakeRequest::deserialize(input)
+            .map_err(|err| invalid(&format!("wake 参数无效：{err}")))?;
+        let delay =
+            i64::try_from(request.delay_seconds).map_err(|_| invalid("唤醒时间超出范围"))?;
+        let reason = request.reason.trim();
+        if reason.is_empty() {
+            return Err(invalid("wake 需要非空 reason"));
         }
-        let guard_name = match input.get("guard_tool") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .ok_or_else(|| invalid("guard_tool 需要规则名称"))?,
-            ),
-        };
         if delay == 0 {
-            let removed = watch::cancel_wakes(eja, reason, guard_name)?;
+            let removed = watch::cancel_wakes(eja, reason, request.guard_tool)?;
             return Ok(format!("cancelled {removed} wake(s) ({reason})"));
         }
-        let guard = if let Some(checker) = guard_name {
+        let guard = if let Some(checker) = request.guard_tool {
             watch::registered_check(eja, checker)?;
-            let remaining = match input.get("max_checks") {
-                None => 60,
-                Some(value) => value
-                    .as_u64()
-                    .filter(|count| (1..=1000).contains(count))
-                    .ok_or_else(|| invalid("max_checks 须为 1–1000 的整数"))?
-                    as u32,
-            };
             Some(WakeGuard {
                 checker: checker.into(),
                 interval_seconds: delay,
-                remaining,
+                remaining: request.max_checks.map(NonZeroU64::get),
             })
         } else {
             if input.get("max_checks").is_some() {

@@ -49,7 +49,8 @@ impl FileCheck {
 pub struct WakeGuard {
     pub checker: String,
     pub interval_seconds: i64,
-    pub remaining: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,7 +223,7 @@ pub fn tick(
             .map_err(|err| err.to_string())
             .and_then(|check| check.matches(data_dir).map_err(|err| err.to_string()));
         let retry = match &observation {
-            Ok(false) if guard.remaining > 1 => now
+            Ok(false) if guard.remaining.is_none_or(|remaining| remaining > 1) => now
                 .checked_add(guard.interval_seconds)
                 .map(|at| (at, format_at(at))),
             _ => None,
@@ -280,7 +281,7 @@ fn settle_guarded_wake(
         if matched {
             check_evidence::publish(tx, &guard.checker)?;
         } else if let Some((at, display)) = retry_at {
-            guard.remaining -= 1;
+            guard.remaining = guard.remaining.map(|remaining| remaining - 1);
             alarm.fire_at_unix = at;
             alarm.fire_at_display = display;
             wakes.push(alarm);

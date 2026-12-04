@@ -1,4 +1,4 @@
-import CryptoKit
+import ejaDigest
 import Foundation
 
 public enum UiRuntime {
@@ -6,39 +6,10 @@ public enum UiRuntime {
         dataDir.appendingPathComponent("ui/.reload-baseline")
     }
 
-    public static func resolveTemplateDir() -> URL? {
-        let fm = FileManager.default
-        if let res = Bundle.main.resourceURL?.appendingPathComponent("ui-template", isDirectory: true),
-           isTemplateDir(res, fm: fm) {
-            return res
-        }
-        var cursor = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true).standardizedFileURL
-        for _ in 0..<8 {
-            for candidate in [cursor, cursor.appendingPathComponent("macos", isDirectory: true)] {
-                if isTemplateDir(candidate, fm: fm) { return candidate }
-            }
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path { break }
-            cursor = parent
-        }
-        return nil
-    }
-
     @discardableResult
-    public static func bootstrapIfNeeded(dataDir: URL, templateDir _: URL? = nil) -> Bool {
+    public static func bootstrapIfNeeded(dataDir: URL) -> Bool {
         // The launcher owns installation of the apply command, including when loading an older custom UI.
         FileManager.default.isExecutableFile(atPath: dataDir.appendingPathComponent("ui/apply.sh").path)
-    }
-
-    private static func isTemplateDir(_ url: URL, fm: FileManager) -> Bool {
-        fm.fileExists(atPath: url.appendingPathComponent("Package.swift").path)
-            && fm.fileExists(atPath: url.appendingPathComponent("Sources/ejaApp").path)
-    }
-
-    private static func binaryDigest(at url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     @discardableResult
@@ -50,7 +21,7 @@ public enum UiRuntime {
         guard Bundle.main.bundleURL.pathExtension == "app",
               let loaded = ProcessInfo.processInfo.environment["eja_LOADED_UI_DIGEST"],
               let cache = ProcessInfo.processInfo.environment["eja_UI_CACHE"],
-              let staged = binaryDigest(at: URL(fileURLWithPath: cache)),
+              let staged = FileDigest.sha256Hex(ofFile: URL(fileURLWithPath: cache)),
               staged != loaded,
               staged != ProcessInfo.processInfo.environment["eja_REJECTED_UI_DIGEST"] else { return false }
         if baselineId >= 0 {

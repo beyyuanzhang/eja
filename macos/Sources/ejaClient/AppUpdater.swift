@@ -1,5 +1,5 @@
 import AppKit
-import CryptoKit
+import ejaDigest
 import Foundation
 
 public struct AppUpdate: Equatable, Sendable {
@@ -183,7 +183,7 @@ public final class AppUpdater: ObservableObject {
             openReleasePage(update)
             return
         }
-        let appURL = Bundle.main.bundleURL.standardizedFileURL
+        let appURL = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
         let parentDir = appURL.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
             phase = .failed("当前应用目录不可写（\(parentDir.path)），请前往 GitHub 手动下载替换。", update)
@@ -364,7 +364,7 @@ public final class AppUpdater: ObservableObject {
             throw UpdaterError.message("无法读取安装包 SHA-256 校验值")
         }
         let fileData = try Data(contentsOf: dmgFile, options: .mappedIfSafe)
-        let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
+        let actual = FileDigest.sha256Hex(fileData)
         guard actual == expected else {
             throw UpdaterError.message("安装包 SHA-256 校验不匹配")
         }
@@ -404,10 +404,17 @@ public final class AppUpdater: ObservableObject {
         dataDir: String
     ) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", swapAndRelaunchScript, "--", "\(pid)", stagedApp.path, targetApp.path, dataDir, "/usr/bin/open", "60"]
+        process.arguments = ["-c", swapAndRelaunchScript, "--", "\(pid)", stagedApp.path, targetApp.path, dataDir, "/usr/bin/open", "60", version]
+        let handoff = Pipe()
+        process.standardOutput = handoff
         try process.run()
+        try? handoff.fileHandleForWriting.close()
+        guard handoff.fileHandleForReading.availableData == Data("ready\n".utf8) else {
+            throw UpdaterError.message("已有更新在切换此应用，或当前安装版本已变化")
+        }
     }
 
     nonisolated static let swapAndRelaunchScript = """
@@ -417,8 +424,18 @@ public final class AppUpdater: ObservableObject {
         DATA_DIR="$4"
         OPEN="$5"
         TIMEOUT="$6"
+        EXPECTED="${7-}"
         BACKUP="$STAGED.previous"
         PREVIOUS="$(dirname "$TARGET")/.$(basename "$TARGET").previous"
+        exec 9>>"$PREVIOUS.lock"
+        if ! /usr/bin/lockf -s -t 0 9; then
+          rm -rf "$STAGED"
+          exit 1
+        fi
+        if [ -n "$EXPECTED" ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TARGET/Contents/Info.plist")" != "$EXPECTED" ]; then
+          rm -rf "$STAGED"
+          exit 1
+        fi
         CHECK_DIR="$(mktemp -d "$STAGED.check.XXXXXX")" || exit 1
         HEALTH="$CHECK_DIR/ready"
         trap 'rm -rf "$CHECK_DIR"' EXIT
@@ -446,6 +463,8 @@ public final class AppUpdater: ObservableObject {
             sleep 0.1
           done
         }
+        printf 'ready\\n'
+        exec >/dev/null
         while kill -0 "$PID" 2>/dev/null; do sleep 0.05; done
         if ! mv "$TARGET" "$BACKUP"; then
           rm -rf "$STAGED"
