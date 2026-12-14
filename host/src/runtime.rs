@@ -982,6 +982,7 @@ mod tests {
     use crate::context::messages_bytes;
     use crate::hands::ANSWER_WITH_RECEIPT;
     use crate::llm::{ModelReply, ToolCall, ToolOutput};
+    #[cfg(target_os = "macos")]
     use crate::state::concern;
     use crate::tool::ToolSpec;
     use std::collections::BTreeMap;
