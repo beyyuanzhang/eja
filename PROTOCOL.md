@@ -28,8 +28,8 @@ eja-host --daemon --data-dir "<data_dir>"
 - `answer_with_receipt` 只接受本回合检索已返回的已观测回执。检索策略的更新从后续回合起生效，变更和撤回由 `eja.recall` 记录。学习和撤回条件见[检索回放测试](host/src/runtime/recall/tests.rs)。
 - 检索结果超出工具预算时按排序保留装得下的完整事实，并标记 `truncated`。检索仍受返回条数与字节预算限制，日志增长会改变同一线索的可见结果。
 - `capabilities.json` 保存统一能力数组（内嵌默认常驻的 `builtin` `shell` 能力、自由实现的 `exec` 本地插件能力，以及 `stdio` / `http` MCP 能力），文件变更在运行期自动热加载。宿主在启动 `exec` 与 `stdio` 能力进程时注入 `EJA_CAPABILITY_ID`、`EJA_CAPABILITY_DATA_DIR`（即 `capabilities/<id>/data/`）与 `eja_DATA_DIR`。`exec` 插件通过 `stdin` 接收参数 JSON、向 `stdout` 输出结果文本（退出码 `0` 为 `Observed`，非 `0` 为 `Failed`），零协议框架绑定。HTTP 能力支持标准 MCP OAuth 2.1（RFC 9728 / RFC 8414 元数据发现、RFC 7591 动态客户端注册 + PKCE 本地回环回调，以及 RFC 8628 设备码授权流；要求预注册 Client ID 的服务可在能力键值中提供 `X-OAuth-Client-Id`）；OAuth Token 保存在内核目录 `oauth.json` 并由宿主自动注入与刷新，`capabilities.json` 无需保存明文 Token。
-- 应用包提供出厂界面、`ejaClient` 和构建模板。要定制界面，先用 `ui/apply.sh --init` 创建 `ui/Sources/ejaApp`，编辑后运行 `ui/apply.sh`。成功构建会启用本地界面，eja 空闲时沿用当前数据目录重启。已有源码可直接修改和应用。
-- 更新应用时，启动器用新包重编已启用的本地界面。重编失败、加载失败或按住 Option 启动时使用出厂界面。本地源码始终原样保留。旧版出厂副本会继续使用出厂界面，实际应用过的定制会被迁移。旧 `ui/.versions/` 快照作为普通文件保留。
+- 应用包提供出厂壳层、界面、`ejaClient` 和构建模板。壳层（进程、菜单栏、通知、守护进程连接）始终来自已安装的应用。要定制界面，先用 `ui/apply.sh --init` 创建 `ui/Sources/ejaSurface`，编辑后运行 `ui/apply.sh`。父本快照在 `ui/.base`。成功构建会启用本地界面，eja 空闲时沿用当前数据目录重启。
+- 更新应用时，启动器按父本、本地界面和出厂界面做三方合并后重编。只有本地改过的文件保留本地版本，只有出厂改过的文件继承出厂版本。双方都改过则记入 `ui/conflicts`，本地源码和父本保持原样，本次使用出厂界面。重编失败、加载失败或按住 Option 启动时同样使用出厂界面。旧的 `ui/Sources/ejaApp` 会迁入界面目录，原树保存在 `ui/Sources/ejaApp.previous`；旧 `ejaApp.swift`、`Shell/`、`Root.swift` 和 `ContentView.swift` 不参与编译，改用随应用提供的壳层与新界面入口。旧 `ui/.versions/` 快照作为普通文件保留。
 
 `exec` 插件可直接向 `stdout` 输出图像，MCP 服务可通过 `image` 内容块返回图像。JPEG、PNG、GIF 和 WebP 共用模型图像接口。图像只发给收到该工具回执的下一步模型请求。主体日志只保存文字回执，模型请求会用 `images_omitted` 表明超出窗口而省略的图像数。
 
@@ -58,7 +58,7 @@ eja-host --daemon --data-dir "<data_dir>"
 
 历史分页、配置保存回执、Provider 测试与模型列表、能力调用结果发送给发起请求的客户端。普通状态快照和任务进度向已同步的客户端广播。
 
-- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.16","resources_dir":"/example/resources","status":"idle","status_detail":"在线","data_dir":"/example/eja","configured":false,"config":{"providers":[],"judge":{"provider_id":"","model":""},"capabilities":[]},"capability_statuses":[],"stream":[],"concerns":[],"wakes":[],"ajas":[]}`
+- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.17","resources_dir":"/example/resources","status":"idle","status_detail":"在线","data_dir":"/example/eja","configured":false,"config":{"providers":[],"judge":{"provider_id":"","model":""},"capabilities":[]},"capability_statuses":[],"stream":[],"concerns":[],"wakes":[],"ajas":[]}`
   `config.providers[].api_key` 始终为空字符串，`has_api_key` 表示是否已保存密钥。工具事件可附带 `outcome_status`、原始回执 ID `receipt_id` 与 `truncated`，这些字段由事实日志生成。`wakes[]` 可附带 `guard`，其中 `checker` 为规则名，`remaining` 为剩余检查次数；省略 `remaining` 表示持续到命中或取消。
 - 历史分页 `{"event":"history","items":[{"id":21,"kind":"person","text":"你好"}],"more":true}`。`items` 与 `stream` 条目格式相同，`more` 表示是否还有更早的日志。
 - 回合内活动 `{"event":"activity","status_detail":"执行 Shell"}`。回合开始和结束仍发送状态快照。

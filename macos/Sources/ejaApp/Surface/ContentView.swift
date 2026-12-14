@@ -4,28 +4,13 @@ import SwiftUI
 @MainActor
 final class ContentUIState: ObservableObject {
     @Published var draftText: String = ""
-    @Published var settingsOpen: Bool = false
-    @Published var baselineId: Int64 = -1
     @Published var sendHovered: Bool = false
     @Published var showAgenda: Bool = false
-
-    func captureBaselineIfNeeded(isReady: Bool, dataDir: String, from stream: [StreamItemDTO]) {
-        guard isReady, baselineId < 0 else { return }
-        if !dataDir.isEmpty {
-            let file = UiRuntime.reloadBaselineFile(in: URL(fileURLWithPath: dataDir, isDirectory: true))
-            if let raw = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-               let saved = Int64(raw) {
-                try? FileManager.default.removeItem(at: file)
-                baselineId = saved
-                return
-            }
-        }
-        baselineId = stream.last?.id ?? 0
-    }
 }
 
 struct ContentView: View {
     @ObservedObject var client: HostClient
+    @ObservedObject var shell: ShellState
     @ObservedObject var ui: ContentUIState
     @ObservedObject var updater: AppUpdater
     @FocusState private var composerFocused: Bool
@@ -124,11 +109,11 @@ struct ContentView: View {
                 .animation(.easeOut(duration: 0.16), value: client.errorBanner != nil)
             }
 
-            if ui.settingsOpen {
+            if shell.settingsOpen {
                 Color.black.opacity(0.12)
                     .ignoresSafeArea()
                     .onTapGesture {
-                        withAnimation(.smooth) { ui.settingsOpen = false }
+                        withAnimation(.smooth) { shell.settingsOpen = false }
                     }
                     .transition(.opacity)
                     .zIndex(1)
@@ -154,16 +139,16 @@ struct ContentView: View {
                 }
 
                 Button {
-                    withAnimation(.smooth) { ui.settingsOpen.toggle() }
+                    withAnimation(.smooth) { shell.settingsOpen.toggle() }
                 } label: {
-                    Image(systemName: ui.settingsOpen ? "xmark" : "slider.horizontal.3")
+                    Image(systemName: shell.settingsOpen ? "xmark" : "slider.horizontal.3")
                         .font(.body)
                         .contentTransition(.symbolEffect(.replace))
                         .symbolEffect(.pulse, isActive: client.isReady && !client.isConfigured)
                 }
                 .buttonStyle(ejaIconButtonStyle())
                 .accessibilityLabel("设置")
-                .keyboardShortcut(ui.settingsOpen ? .cancelAction : nil)
+                .keyboardShortcut(shell.settingsOpen ? .cancelAction : nil)
                 .disabled(!client.isReady)
             }
             .padding(.top, 4)
@@ -171,15 +156,11 @@ struct ContentView: View {
             .zIndex(3)
         }
         .tint(ejaTheme.ink)
-        .onChange(of: ui.settingsOpen) { _, open in
+        .onChange(of: shell.settingsOpen) { _, open in
             composerFocused = !open
         }
         .onAppear {
             composerFocused = true
-            ui.captureBaselineIfNeeded(isReady: client.isReady, dataDir: client.dataDir, from: client.stream)
-        }
-        .onChange(of: client.isReady) { _, ready in
-            ui.captureBaselineIfNeeded(isReady: ready, dataDir: client.dataDir, from: client.stream)
         }
     }
 
@@ -259,7 +240,7 @@ struct ContentView: View {
             updater.installUpdate(
                 update,
                 dataDir: client.dataDir,
-                baselineId: ui.baselineId,
+                baselineId: shell.baselineId,
                 canInstall: { await client.stopForUpdate() }
             ) {
                 client.shutdown(wait: true)
@@ -330,17 +311,17 @@ struct ContentView: View {
     }
 
     private var visibleItems: [StreamItemDTO] {
-        guard ui.baselineId >= 0 else { return [] }
-        return client.stream.filter { $0.id > ui.baselineId && $0.kind != "event" }
+        guard shell.baselineId >= 0 else { return [] }
+        return client.stream.filter { $0.id > shell.baselineId && $0.kind != "event" }
     }
 
     private var canLoadEarlier: Bool {
-        ui.baselineId >= 0 && (client.stream.contains { $0.id <= ui.baselineId } || client.canLoadEarlier)
+        shell.baselineId >= 0 && (client.stream.contains { $0.id <= shell.baselineId } || client.canLoadEarlier)
     }
 
     private func loadEarlier() {
-        let hidden = client.stream.contains { $0.id <= ui.baselineId }
-        ui.baselineId = 0
+        let hidden = client.stream.contains { $0.id <= shell.baselineId }
+        shell.baselineId = 0
         if !hidden { client.loadHistory() }
     }
 
@@ -435,7 +416,7 @@ struct ContentView: View {
         let text = ui.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard client.isReady, !text.isEmpty else { return }
         if !client.isConfigured {
-            withAnimation(.smooth) { ui.settingsOpen = true }
+            withAnimation(.smooth) { shell.settingsOpen = true }
             return
         }
         ui.draftText = ""

@@ -3,6 +3,26 @@ import ejaClient
 import SwiftUI
 import UserNotifications
 
+@MainActor
+final class ShellState: ObservableObject {
+    @Published var settingsOpen = false
+    @Published var baselineId: Int64 = -1
+
+    func captureBaselineIfNeeded(isReady: Bool, dataDir: String, from stream: [StreamItemDTO]) {
+        guard isReady, baselineId < 0 else { return }
+        if !dataDir.isEmpty {
+            let file = UiRuntime.reloadBaselineFile(in: URL(fileURLWithPath: dataDir, isDirectory: true))
+            if let raw = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let saved = Int64(raw) {
+                try? FileManager.default.removeItem(at: file)
+                baselineId = saved
+                return
+            }
+        }
+        baselineId = stream.last?.id ?? 0
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var onTerminate: (() -> Void)?
     var reopenWindow: (() -> Void)?
@@ -65,7 +85,7 @@ struct ejaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var client = HostClient()
-    @StateObject private var ui = ContentUIState()
+    @StateObject private var shell = ShellState()
     @StateObject private var updater = AppUpdater()
 
     private var windowSize: CGSize {
@@ -79,7 +99,7 @@ struct ejaApp: App {
 
     var body: some Scene {
         Window("eja", id: "main") {
-            ContentView(client: client, ui: ui, updater: updater)
+            ejaSurface(client: client, shell: shell, updater: updater)
         }
         .defaultSize(windowSize)
         .windowStyle(.hiddenTitleBar)
@@ -93,7 +113,11 @@ struct ejaApp: App {
                 openWindow(id: "main")
                 updater.checkOnLaunchIfBundled()
             }
+            shell.captureBaselineIfNeeded(isReady: client.isReady, dataDir: newDir, from: client.stream)
             bootstrapUI(dataDirPath: newDir)
+        }
+        .onChange(of: client.isReady) { _, ready in
+            shell.captureBaselineIfNeeded(isReady: ready, dataDir: client.dataDir, from: client.stream)
         }
         .onChange(of: client.status) { _, newStatus in
             if newStatus == "idle", !client.dataDir.isEmpty {
@@ -112,7 +136,7 @@ struct ejaApp: App {
             }
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
-                    withAnimation(.smooth) { ui.settingsOpen.toggle() }
+                    withAnimation(.smooth) { shell.settingsOpen.toggle() }
                 }
                 .keyboardShortcut(",", modifiers: .command)
                 .disabled(!client.isReady)
@@ -190,7 +214,7 @@ struct ejaApp: App {
         guard !appDelegate.safeMode,
               client.isReady,
               client.status == "idle" else { return }
-        UiRuntime.reloadIfNeeded(in: dataDir, baselineId: ui.baselineId) {
+        UiRuntime.reloadIfNeeded(in: dataDir, baselineId: shell.baselineId) {
             client.shutdown(wait: true)
         }
     }

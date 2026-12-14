@@ -901,6 +901,10 @@ impl CapabilityCall {
         &self.config.id
     }
 
+    pub fn capability(&self) -> &str {
+        &self.tool.capability
+    }
+
     pub fn execute(
         &self,
         sandbox: &Sandbox,

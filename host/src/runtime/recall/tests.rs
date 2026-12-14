@@ -85,10 +85,6 @@ impl Brain for Judge {
         );
         Ok(reply)
     }
-
-    fn test_connection(&self, _: &ProviderConfig, _: &str) -> std::result::Result<String, String> {
-        unreachable!()
-    }
 }
 
 fn note(rt: &HostRuntime, detail: &str) -> Id {

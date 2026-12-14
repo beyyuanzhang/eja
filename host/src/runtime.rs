@@ -1,22 +1,15 @@
-use crate::aja::{AjaManager, AjaSpawnRequest, AjaStatus, DispatchRequest, MAX_TASK_TEXT_BYTES};
-use crate::config::{
-    write_json_atomic, CapabilityConfig, CapabilityTransport, ConfigPatch, HostConfig,
-    ProviderConfig, ProviderKind,
-};
-use crate::hands::{activity_label, format_local_unix, Hands, ANSWER_WITH_RECEIPT};
+use crate::aja::{AjaManager, AjaStatus};
+use crate::config::{write_json_atomic, CapabilityConfig, ConfigPatch, HostConfig, ProviderConfig};
+use crate::hands::{format_local_unix, Hands};
 use crate::http::truncate_utf8;
-use crate::llm::{
-    apply_tool_exchange, expire_tool_images, list_models, project_window, tool_messages, Brain,
-    HttpBrain, ToolCall, ToolOutput, MIN_WINDOW_BYTES,
-};
+use crate::llm::{Brain, HttpBrain};
 use crate::mcp::{CapabilityStatus, DiscoveredCapability};
-use crate::oauth::{spawn_oauth_flow, OAuthEvent};
+use crate::oauth::OAuthEvent;
 use crate::sandbox::{Sandbox, TrustedDir};
 use crate::state::{
-    self, concern,
+    self,
     watch::{self, WakeAlarm},
 };
-use crate::tool::{ToolSpec, ToolTarget};
 use eja_core::{eja, Entry, Fact, Id, Outcome, Source, Timestamp};
 use eja_memory::MemoryIndex;
 use serde::{Deserialize, Serialize};
@@ -33,14 +26,15 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod capabilities;
 mod recall;
+mod turn;
 
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
 pub type TargetedEventSink = Arc<dyn Fn(u64, Value) + Send + Sync>;
 pub const PROTOCOL_VERSION: u32 = 3;
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RETRY_ATTEMPTS: u8 = 3;
-const MAX_FRONTEND_CALLS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
@@ -162,12 +156,6 @@ pub struct HostState {
     pub wakes: Vec<WakeAlarm>,
 }
 
-struct DiscoveryJob {
-    generation: u64,
-    cancel: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
-}
-
 pub struct HostRuntime {
     data_dir: TrustedDir,
     core_dir: TrustedDir,
@@ -179,7 +167,7 @@ pub struct HostRuntime {
     capabilities_bytes: Option<Vec<u8>>,
     sandbox: Sandbox,
     hands: Arc<Mutex<Hands>>,
-    discovery: Option<DiscoveryJob>,
+    discovery: Option<capabilities::DiscoveryJob>,
     ajas: AjaManager,
     wake_tx: Option<Sender<Result<HostCommand, String>>>,
     next_capability_call: u64,
@@ -449,45 +437,6 @@ impl HostRuntime {
         }
     }
 
-    fn drain_turn_commands(&mut self) {
-        self.drain_commands(true);
-        if self.shutting_down {
-            return;
-        }
-        if self
-            .next_wake_delay()
-            .is_ok_and(|delay| delay.is_some_and(|delay| delay.is_zero()))
-        {
-            if let Err(err) = self.tick_watches(true) {
-                self.emit_error(err);
-            }
-        }
-        let _ = self.drain_aja_completions();
-    }
-
-    // Keep journal and command handling on the host thread while external I/O waits.
-    fn wait_during_turn<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> Result<T, String> {
-        std::thread::scope(|scope| {
-            let (done, result) = mpsc::sync_channel(1);
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    let _ = done.send(work());
-                })
-                .map_err(|err| format!("无法启动回合执行线程: {err}"))?;
-            let value = loop {
-                self.drain_turn_commands();
-                match result.recv_timeout(Duration::from_millis(25)) {
-                    Ok(value) => break Some(value),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-                }
-            };
-            let _ = worker.join();
-            self.drain_turn_commands();
-            value.ok_or_else(|| "回合执行线程异常退出".into())
-        })
-    }
-
     fn drain_aja_completions(&mut self) -> bool {
         let completions = self.ajas.drain_completions();
         if completions.is_empty() {
@@ -524,120 +473,6 @@ impl HostRuntime {
             self.emit_state(None);
         }
         recorded
-    }
-
-    fn dispatch_aja(&mut self, args: &Value) -> eja_core::Result<ToolOutput> {
-        let request = DispatchRequest::deserialize(args)
-            .map_err(|err| eja_core::Error::Invalid(format!("dispatch 参数无效：{err}")))?;
-        let title = request.title.trim();
-        let goal = request.goal.trim();
-        if title.is_empty() || goal.is_empty() {
-            return Err(eja_core::Error::Invalid(
-                "dispatch 需要非空的 title 和 goal".into(),
-            ));
-        }
-        let context = request.context.unwrap_or_default().trim();
-        if title.len() > 256 || goal.len() + context.len() > MAX_TASK_TEXT_BYTES {
-            return Err(eja_core::Error::Invalid("后台任务标题或上下文过长".into()));
-        }
-        let Some((provider, model)) = self.config.resolve_judge() else {
-            return Err(eja_core::Error::Invalid("尚未配置可用的 LLM 模型".into()));
-        };
-        let (provider, model) = (provider.clone(), model.to_string());
-        let worker_tools = self
-            .hands
-            .lock()
-            .map(|hands| hands.worker_tools())
-            .unwrap_or_default();
-        let tool_map: HashMap<String, ToolSpec> = worker_tools
-            .iter()
-            .map(|spec| (spec.name.clone(), spec.clone()))
-            .collect();
-        let hands = Arc::clone(&self.hands);
-        let sandbox = self.sandbox.clone();
-        let data_dir = self.data_dir.clone();
-        let emit_for_runner = Arc::clone(&self.emit);
-        let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
-            let Some(spec) = tool_map.get(name) else {
-                return Outcome::Failed(format!("未知后台工具: {name}")).into();
-            };
-            let prepared = hands
-                .lock()
-                .map_err(|_| "能力池锁异常".to_string())
-                .and_then(|hands| match spec.target {
-                    ToolTarget::Capability(generation) => {
-                        hands.prepare(&spec.capability, Some(generation))
-                    }
-                    _ => Err("未知后台工具".into()),
-                });
-            let call = match prepared {
-                Ok(call) => call,
-                Err(err) => return Outcome::Failed(err).into(),
-            };
-            let scoped = sandbox.with_cancel(Arc::clone(cancel));
-            let execution = call.execute(&scoped, &data_dir, tag, input);
-            if call.owner() != "shell" && matches!(execution.outcome, Outcome::Observed(_)) {
-                (emit_for_runner)(json!({
-                    "event": "capability_changed",
-                    "id": call.owner(),
-                    "capability": spec.capability,
-                }));
-            }
-            execution
-        });
-        let wake_tx = self.wake_tx.clone();
-        let notify_done: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(tx) = &wake_tx {
-                let _ = tx.send(Ok(HostCommand::AjaFinished));
-            }
-        });
-        let local_now = self
-            .eja
-            .now()
-            .ok()
-            .map(|ts| format_local_unix(ts.as_unix()))
-            .unwrap_or_default();
-        let system_preamble = format!(
-            "数据目录：{}\n本地时区：{}（当前本地时间：{}）",
-            self.data_dir.path().display(),
-            self.local_tz,
-            local_now
-        );
-        // Keep an unfinished action until the worker's result is recorded in the journal.
-        let action = self
-            .eja
-            .act(self.eja.revision()?, "dispatch", args.clone())?;
-        let summary = self.ajas.spawn(
-            action.id,
-            AjaSpawnRequest {
-                title: title.to_string(),
-                goal: goal.to_string(),
-                context: (!context.is_empty()).then(|| context.to_string()),
-                max_steps: request.max_steps,
-                window_bytes: self.config.window_max_bytes(),
-                provider,
-                model,
-                system_preamble,
-                tools: worker_tools,
-                brain: Arc::clone(&self.brain),
-                tool_runner,
-                emit: Arc::clone(&self.emit),
-                notify_done,
-            },
-        );
-        match summary {
-            Ok(summary) => Ok(ToolOutput::Value(json!({
-                "status": "dispatched",
-                "aja_id": summary.id,
-                "title": summary.title,
-                "max_steps": summary.max_steps
-            }))),
-            Err(message) => {
-                self.eja
-                    .finish(action.id, Outcome::Failed(message.clone()))?;
-                Ok(ToolOutput::Value(json!({ "error": message })))
-            }
-        }
     }
 
     fn next_wake_delay(&self) -> Result<Option<Duration>, String> {
@@ -867,200 +702,6 @@ impl HostRuntime {
         Ok(())
     }
 
-    pub fn reload_capabilities(&mut self) {
-        self.refresh_capabilities(true);
-        self.emit_state(None);
-    }
-
-    fn prepare_capability(
-        &self,
-        capability: &str,
-        generation: Option<u64>,
-    ) -> Result<crate::mcp::CapabilityCall, String> {
-        self.hands
-            .lock()
-            .map_err(|_| "能力池锁异常".to_string())?
-            .prepare(capability, generation)
-    }
-
-    fn update_dead_capabilities(&self) {
-        if self
-            .hands
-            .lock()
-            .is_ok_and(|mut hands| hands.disconnect_dead())
-        {
-            self.emit_state(None);
-        }
-    }
-
-    fn call_capability(
-        &mut self,
-        request_id: String,
-        capability: String,
-        input: Value,
-        reply: EventSink,
-    ) {
-        self.refresh_capabilities(false);
-        self.frontend_calls.retain(|thread| !thread.is_finished());
-        let call_name = capability.clone();
-        let respond = move |outcome| {
-            let mut payload = json!({
-                "event": "capability_result",
-                "id": request_id,
-                "capability": call_name,
-            });
-            match outcome {
-                Outcome::Observed(output) => {
-                    payload["ok"] = json!(true);
-                    payload["output"] = json!(output);
-                }
-                Outcome::Failed(error) | Outcome::Unknown(error) => {
-                    payload["ok"] = json!(false);
-                    payload["error"] = json!(error);
-                }
-            }
-            reply(payload);
-        };
-        if self.frontend_calls.len() >= MAX_FRONTEND_CALLS {
-            respond(Outcome::Failed("前端能力调用已达并发上限".into()));
-            return;
-        }
-        let prepared = match self.prepare_capability(&capability, None) {
-            Ok(call) => call,
-            Err(error) => {
-                respond(Outcome::Failed(error));
-                return;
-            }
-        };
-        self.next_capability_call += 1;
-        let tag = format!("cap-{}-{}", std::process::id(), self.next_capability_call);
-        let sandbox = self.sandbox.with_cancel(Arc::clone(&self.frontend_cancel));
-        let dir = self.data_dir.clone();
-        let wake = self.wake_tx.clone();
-        let in_thread = respond.clone();
-        match std::thread::Builder::new().spawn(move || {
-            in_thread(prepared.execute(&sandbox, &dir, &tag, &input).outcome);
-            if let Some(tx) = wake {
-                let _ = tx.send(Ok(HostCommand::CapabilityFinished));
-            }
-        }) {
-            Ok(thread) => self.frontend_calls.push(thread),
-            Err(error) => respond(Outcome::Failed(error.to_string())),
-        }
-    }
-
-    pub fn oauth_capability(&mut self, id: String) {
-        self.refresh_capabilities(false);
-        let Some(cfg) = self
-            .config
-            .capabilities
-            .iter()
-            .find(|c| c.enabled && c.id == id)
-            .cloned()
-        else {
-            self.emit_error(format!("能力缺失或已关闭: {id}"));
-            return;
-        };
-        let CapabilityTransport::Http { url, headers } = cfg.transport else {
-            self.emit_error("仅 HTTP 能力支持 OAuth 授权");
-            return;
-        };
-        if url.trim().is_empty() {
-            self.emit_error("请先填写能力 URL");
-            return;
-        }
-        if let Some(prev) = self.oauth_cancels.remove(&id) {
-            prev.store(true, Ordering::Relaxed);
-        }
-        if let Ok(mut hands) = self.hands.lock() {
-            hands.set_oauth_code(&id, None);
-        }
-        let cancel = spawn_oauth_flow(id.clone(), url, headers, self.oauth_tx.clone());
-        self.oauth_cancels.insert(id, cancel);
-    }
-
-    pub fn poll_oauth_events(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(ev) = self.oauth_rx.try_recv() {
-            match ev {
-                OAuthEvent::DeviceCode { id, flow, code } => {
-                    if self
-                        .oauth_cancels
-                        .get(&id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &flow))
-                    {
-                        if let Ok(mut hands) = self.hands.lock() {
-                            hands.set_oauth_code(&id, Some(code));
-                        }
-                        changed = true;
-                    }
-                }
-                OAuthEvent::Finished { id, flow, result } => {
-                    if !self
-                        .oauth_cancels
-                        .get(&id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &flow))
-                    {
-                        continue;
-                    }
-                    self.oauth_cancels.remove(&id);
-                    if let Ok(mut hands) = self.hands.lock() {
-                        hands.set_oauth_code(&id, None);
-                    }
-                    match result {
-                        Ok(token) => {
-                            let save_res = match self.hands.lock() {
-                                Ok(mut hands) => hands.save_oauth_token(&id, token),
-                                Err(_) => Err("能力池锁异常".into()),
-                            };
-                            if let Err(err) = save_res {
-                                self.emit_error(format!("保存 OAuth 凭证失败: {err}"));
-                            } else {
-                                self.start_capability_discovery();
-                            }
-                        }
-                        Err(err) => {
-                            self.emit_error(err);
-                        }
-                    }
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.emit_state(None);
-        }
-        changed
-    }
-
-    fn test_provider(
-        &self,
-        id: String,
-        mut provider: ProviderConfig,
-        model: String,
-        emit: EventSink,
-    ) {
-        provider.reuse_api_key(&self.config.providers);
-        let brain = Arc::clone(&self.brain);
-        std::thread::spawn(move || {
-            let (ok, message) = match brain.test_connection(&provider, &model) {
-                Ok(message) => (true, message),
-                Err(err) => (false, err),
-            };
-            emit(json!({ "event": "provider_test", "id": id, "ok": ok, "message": message }));
-        });
-    }
-
-    fn list_provider_models(&self, id: String, mut provider: ProviderConfig, emit: EventSink) {
-        provider.reuse_api_key(&self.config.providers);
-        std::thread::spawn(move || {
-            emit(match list_models(&provider) {
-                Ok(models) => json!({"event":"provider_models", "id":id, "models":models}),
-                Err(err) => json!({"event":"provider_models", "id":id, "error":err}),
-            });
-        });
-    }
-
     fn record_user_message(&mut self, raw: &str) -> bool {
         let text = raw.trim();
         if text.is_empty() {
@@ -1108,482 +749,6 @@ impl HostRuntime {
         Ok(fired)
     }
 
-    fn refresh_capabilities(&mut self, force: bool) {
-        let bytes = match HostConfig::read_capabilities(&self.data_dir) {
-            Ok(bytes) => bytes,
-            Err(err) => return self.emit_error(err),
-        };
-        if !force && self.capabilities_bytes == bytes {
-            self.update_dead_capabilities();
-            return;
-        }
-        self.capabilities_bytes = bytes;
-        match HostConfig::parse_capabilities(self.capabilities_bytes.as_deref()) {
-            Ok(capabilities) if force || self.config.capabilities != capabilities => {
-                self.oauth_cancels.retain(|id, cancel| {
-                    let previous = self.config.capabilities.iter().find(|cap| cap.id == *id);
-                    let current = capabilities.iter().find(|cap| cap.id == *id && cap.enabled);
-                    let keep = previous
-                        .zip(current)
-                        .is_some_and(|(old, new)| old.transport == new.transport);
-                    if !keep {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                    keep
-                });
-                if let Ok(mut hands) = self.hands.lock() {
-                    hands.reload(&capabilities, force);
-                }
-                self.config.capabilities = capabilities;
-                self.start_capability_discovery();
-            }
-            Ok(_) => {}
-            Err(err) => self.emit_error(err),
-        }
-    }
-
-    fn start_capability_discovery(&mut self) {
-        if self.shutting_down {
-            return;
-        }
-        if let Some(active) = &self.discovery {
-            if self
-                .hands
-                .lock()
-                .is_ok_and(|hands| !hands.is_pending_discovery(active.generation))
-            {
-                active.cancel.store(true, Ordering::Relaxed);
-            }
-            return;
-        }
-        loop {
-            let Some(discovery) = self
-                .hands
-                .lock()
-                .ok()
-                .and_then(|hands| hands.next_discovery())
-            else {
-                return;
-            };
-            #[cfg(test)]
-            if self.wake_tx.is_none() {
-                self.apply_capability_discovery(discovery.run(&AtomicBool::default()));
-                continue;
-            }
-            let sender = self.wake_tx.as_ref().expect("host command sender").clone();
-            let generation = discovery.generation;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let worker_cancel = Arc::clone(&cancel);
-            match std::thread::Builder::new()
-                .name("mcp-discovery".into())
-                .spawn(move || {
-                    let result = discovery.run(&worker_cancel);
-                    let _ = sender.send(Ok(HostCommand::CapabilityDiscovered { result }));
-                }) {
-                Ok(thread) => {
-                    self.discovery = Some(DiscoveryJob {
-                        generation,
-                        cancel,
-                        thread,
-                    });
-                    return;
-                }
-                Err(error) => self.apply_capability_discovery(DiscoveredCapability::failed(
-                    generation,
-                    error.to_string(),
-                )),
-            }
-        }
-    }
-
-    fn finish_capability_discovery(&mut self, result: DiscoveredCapability) {
-        if let Some(active) = self.discovery.take() {
-            let _ = active.thread.join();
-        }
-        self.apply_capability_discovery(result);
-        self.start_capability_discovery();
-    }
-
-    fn apply_capability_discovery(&mut self, result: DiscoveredCapability) {
-        if self
-            .hands
-            .lock()
-            .is_ok_and(|mut hands| hands.complete_discovery(result))
-        {
-            self.emit_state(None);
-        }
-    }
-
-    fn run_turn(&mut self, proactive: bool, trigger_id: Id) -> bool {
-        self.drain_turn_commands();
-        self.set_status("thinking", "思考中…");
-        self.refresh_capabilities(false);
-        let window_max_bytes = self.config.window_max_bytes();
-        let max_steps = self.config.max_steps();
-        let setup = (|| -> Result<_, (bool, String)> {
-            let Some((provider, model)) = self.config.resolve_judge() else {
-                return Err((true, "请先在设置中配置可用的 LLM Provider 与主模型".into()));
-            };
-            let (provider, model) = (provider.clone(), model.to_string());
-            if window_max_bytes < MIN_WINDOW_BYTES {
-                return Err((
-                    true,
-                    format!(
-                        "上下文窗口至少需要 {MIN_WINDOW_BYTES} 字节。请调整设置，当前请求已保留。"
-                    ),
-                ));
-            }
-            let head = self
-                .eja
-                .revision()
-                .map_err(|err| (false, format!("读取日志版本失败: {err}")))?;
-            let turn = state::begin_turn(&self.eja, trigger_id, head)
-                .map_err(|err| (false, format!("保存回合起点失败: {err}")))?;
-            let mut next_anchor = self.anchor;
-            let messages =
-                project_window(&self.eja, &mut next_anchor, head, window_max_bytes, turn)
-                    .map_err(|err| (false, format!("构建日志窗口失败: {err}")))?;
-            self.persist_anchor(next_anchor)
-                .map_err(|err| (false, err))?;
-            Ok((provider, model, messages, head, turn))
-        })();
-        let (provider, model, mut messages, policy_head, turn) = match setup {
-            Ok(ready) => ready,
-            Err((clear_retry, msg)) => {
-                if clear_retry {
-                    self.clear_retry();
-                }
-                self.emit_error(msg);
-                self.set_status("idle", "在线");
-                return false;
-            }
-        };
-        let data_dir_str = self.data_dir.path().display().to_string();
-        let local_now = self
-            .eja
-            .now()
-            .ok()
-            .map(|ts| format_local_unix(ts.as_unix()));
-        let system = crate::prompt::executive_prompt(crate::prompt::Grounding {
-            kernel_version: KERNEL_VERSION,
-            protocol_version: PROTOCOL_VERSION,
-            resources_dir: self.resources_dir.as_deref(),
-            data_dir: &data_dir_str,
-            local_tz: &self.local_tz,
-            local_now: local_now.as_deref(),
-        });
-
-        let mut completed = false;
-        let mut fatal_error: Option<String> = None;
-        let mut recoverable = false;
-        let mut search_turn = (!proactive).then(|| recall::SearchTurn::new(policy_head));
-        for _ in 0..max_steps {
-            self.drain_turn_commands();
-            if self.cancelled() {
-                break;
-            }
-            self.set_status("thinking", "思考中…");
-            self.refresh_capabilities(false);
-            self.poll_oauth_events();
-            let tools = self
-                .hands
-                .lock()
-                .map(|hands| hands.tools(search_turn.is_some()))
-                .unwrap_or_default();
-            let brain = Arc::clone(&self.brain);
-            let emit = Arc::clone(&self.emit);
-            let cancel = Arc::clone(&self.cancel);
-            let result = self.wait_during_turn(|| {
-                brain.complete_streaming(
-                    &provider,
-                    &model,
-                    &system,
-                    &messages,
-                    &tools,
-                    &mut |delta| {
-                        if !proactive && !delta.is_empty() && !cancel.load(Ordering::Relaxed) {
-                            emit(json!({ "event": "delta", "text": delta }));
-                        }
-                    },
-                    &cancel,
-                )
-            });
-            if self.cancelled() {
-                break;
-            }
-            let reply = match result.and_then(|reply| reply) {
-                Ok(r) => r,
-                Err(err) => {
-                    recoverable = is_recoverable_llm_error(&err);
-                    fatal_error = Some(err);
-                    break;
-                }
-            };
-            expire_tool_images(&mut messages, &provider.kind);
-
-            let answer = match (reply.calls.as_slice(), &search_turn) {
-                ([], _) => Some((reply.text.as_str(), None)),
-                ([call], Some(trace)) if call.name == ANSWER_WITH_RECEIPT => call.args["text"]
-                    .as_str()
-                    .zip(call.args["receipt"].as_i64())
-                    .filter(|(text, id)| !text.trim().is_empty() && trace.received(*id))
-                    .map(|(text, id)| (text, Some(id))),
-                _ => None,
-            };
-            if let Some((text, receipt)) = answer {
-                let text = normalize_reply_text(text, proactive);
-                if let Err(err) = state::complete_turn(&self.eja, trigger_id, text) {
-                    fatal_error = Some(format!("保存回合结算状态失败: {err}"));
-                    break;
-                }
-                if let (Some(trace), Some(receipt)) = (&search_turn, receipt) {
-                    if let Err(err) =
-                        self.recall
-                            .learn(&self.eja, trigger_id, trace, receipt, &provider.kind)
-                    {
-                        self.emit_error(format!("保存检索策略失败: {err}"));
-                    }
-                }
-                if proactive && !text.is_empty() {
-                    (self.emit)(json!({ "event": "notify", "title": "eja", "body": text }));
-                }
-                completed = true;
-                break;
-            }
-
-            let step_journal_head = match self.eja.revision() {
-                Ok(rev) => rev,
-                Err(err) => {
-                    fatal_error = Some(err.to_string());
-                    break;
-                }
-            };
-            if let Some(trace) = &mut search_turn {
-                trace.batch += 1;
-            }
-            let step = tool_messages(&provider.kind, reply, window_max_bytes, |call, budget| {
-                self.drain_turn_commands();
-                if self.cancelled() {
-                    return Err("回合已中止".into());
-                }
-                self.refresh_capabilities(false);
-                self.set_status("thinking", activity_label(&call.name));
-                match self.execute_tool_call(
-                    call,
-                    &tools,
-                    &provider.kind,
-                    budget,
-                    search_turn.as_mut(),
-                ) {
-                    Err(eja_core::Error::Invalid(msg)) => {
-                        Ok(ToolOutput::Value(json!({"error":msg})))
-                    }
-                    result => result.map_err(|err| err.to_string()),
-                }
-            });
-            let mut anchor = self.anchor;
-            let applied = step.and_then(|step| {
-                apply_tool_exchange(
-                    step,
-                    &mut messages,
-                    &self.eja,
-                    &mut anchor,
-                    step_journal_head,
-                    turn,
-                    window_max_bytes,
-                )
-                .map_err(|err| format!("重投影日志窗口失败: {err}"))?;
-                self.persist_anchor(anchor)
-            });
-            if let Err(err) = applied {
-                fatal_error = Some(err);
-                break;
-            }
-        }
-
-        if let Some(trace) = &search_turn {
-            if let Err(err) = self.recall.settle(&self.eja, trace) {
-                self.emit_error(format!("更新检索策略失败: {err}"));
-            }
-        }
-        if completed {
-            self.clear_retry();
-        } else if self.cancelled() {
-            self.clear_retry();
-            completed = state::complete_turn(&self.eja, trigger_id, "").is_ok();
-        } else if let Some(err) = fatal_error {
-            if recoverable && self.retry_attempts < MAX_RETRY_ATTEMPTS {
-                let delay_secs = 5u64 * 3u64.pow(u32::from(self.retry_attempts));
-                self.retry_attempts += 1;
-                self.retry_at = Some(Instant::now() + Duration::from_secs(delay_secs));
-            } else {
-                self.clear_retry();
-                completed = state::complete_turn(&self.eja, trigger_id, "").is_ok();
-            }
-            self.emit_error(format!("执行回合失败: {err}"));
-        } else {
-            self.clear_retry();
-            completed = state::complete_turn(&self.eja, trigger_id, "").is_ok();
-            self.emit_error(format!("达到单回合最大步数上限 ({max_steps})，回合已暂停"));
-        }
-        self.set_status("idle", "在线");
-        if completed {
-            self.recall.warm(&self.eja);
-        }
-        completed
-    }
-
-    fn execute_tool_call(
-        &mut self,
-        call: &ToolCall,
-        tools: &[ToolSpec],
-        provider: &ProviderKind,
-        budget: usize,
-        trace: Option<&mut recall::SearchTurn>,
-    ) -> eja_core::Result<ToolOutput> {
-        match call.name.as_str() {
-            "search" => self
-                .recall
-                .search(
-                    &self.eja,
-                    call.args["cue"].as_str().unwrap_or("").trim(),
-                    provider,
-                    budget,
-                    trace,
-                )
-                .map(ToolOutput::Value),
-            ANSWER_WITH_RECEIPT if trace.is_some() => Err(eja_core::Error::Invalid(
-                "请单独提交非空回复，并提供本回合检索已返回的已观测回执 ID".into(),
-            )),
-            "keep" => {
-                let text = call.args["text"].as_str().unwrap_or("").trim();
-                let checker = match call.args.get("checker") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => {
-                        let name = value.as_str().ok_or_else(|| {
-                            eja_core::Error::Invalid("checker 需要规则名称".into())
-                        })?;
-                        watch::registered_check(&self.eja, name)?;
-                        Some(name)
-                    }
-                };
-                concern::keep_with_check(&self.eja, call.args["concern"].as_i64(), text, checker)
-                    .map(|entry| {
-                        let Fact::Kept { concern, .. } = entry.fact else {
-                            unreachable!()
-                        };
-                        ToolOutput::Value(
-                            json!({"status":"kept", "concern":concern, "fact_id":entry.id}),
-                        )
-                    })
-            }
-            "release" => match call.args["concern"].as_i64() {
-                Some(id) => {
-                    let witness = call.args["witness_fact_id"].as_i64();
-                    concern::release_with_witness(&self.eja, id, witness).map(|entry| {
-                        let Fact::Released {
-                            concern,
-                            witness_fact_id,
-                        } = entry.fact
-                        else {
-                            unreachable!()
-                        };
-                        ToolOutput::Value(json!({
-                            "status": "released",
-                            "concern": concern,
-                            "fact_id": entry.id,
-                            "witness_fact_id": witness_fact_id
-                        }))
-                    })
-                }
-                None => Err(eja_core::Error::Invalid("release 需要整数 concern".into())),
-            },
-            "read" => match call.args["fact"].as_i64() {
-                Some(id) => {
-                    let offset = call.args["offset"].as_u64().unwrap_or(0) as usize;
-                    self.eja.evidence(id).map(|ev| ToolOutput::Read(ev, offset))
-                }
-                None => Err(eja_core::Error::Invalid("read 需要整数 fact".into())),
-            },
-            "dispatch" => self.dispatch_aja(&call.args),
-            "aja_status" => {
-                if let Some(id) = call.args["aja_id"].as_i64() {
-                    Ok(ToolOutput::Value(match self.ajas.get(id) {
-                        Some(item) => json!({ "aja": item }),
-                        None => json!({ "error": format!("未找到 aja #{id}") }),
-                    }))
-                } else {
-                    Ok(ToolOutput::Value(json!({ "ajas": self.ajas.summaries() })))
-                }
-            }
-            "aja_cancel" => match call.args["aja_id"].as_i64() {
-                Some(id) => {
-                    let ok = self.ajas.cancel(id);
-                    Ok(ToolOutput::Value(json!({ "aja_id": id, "cancelled": ok })))
-                }
-                None => Err(eja_core::Error::Invalid(
-                    "aja_cancel 需要整数 aja_id".into(),
-                )),
-            },
-            other => {
-                let spec = tools
-                    .iter()
-                    .find(|tool| tool.target != ToolTarget::Kernel && tool.name == other)
-                    .ok_or_else(|| eja_core::Error::Invalid(format!("未知工具: {other}")))?;
-                let prepared = match spec.target {
-                    ToolTarget::Capability(generation) => Some(
-                        self.prepare_capability(&spec.capability, Some(generation))
-                            .map_err(eja_core::Error::Invalid)?,
-                    ),
-                    _ => None,
-                };
-                let acted =
-                    self.eja
-                        .act(self.eja.revision()?, &spec.capability, call.args.clone())?;
-                let execution = match &prepared {
-                    Some(call) => {
-                        let sandbox = self.sandbox.clone();
-                        let data_dir = self.data_dir.clone();
-                        self.wait_during_turn(|| {
-                            call.execute(
-                                &sandbox,
-                                &data_dir,
-                                &format!("shell-{}", acted.id),
-                                &acted.input,
-                            )
-                        })
-                        .unwrap_or_else(|err| Outcome::Unknown(err).into())
-                    }
-                    None => Hands::execute_host(&acted, &self.eja),
-                };
-                let receipt = self.eja.finish(acted.id, execution.outcome)?;
-                self.update_dead_capabilities();
-                let Fact::Returned { outcome, .. } = receipt.fact else {
-                    unreachable!()
-                };
-                if matches!(outcome, Outcome::Observed(_)) {
-                    if let Some(cap_id) = prepared
-                        .as_ref()
-                        .map(|call| call.owner())
-                        .filter(|id| *id != "shell")
-                    {
-                        (self.emit)(json!({
-                            "event": "capability_changed",
-                            "id": cap_id,
-                            "capability": spec.capability,
-                        }));
-                    }
-                }
-                let value = json!({ "id": receipt.id, "action": acted.id, "outcome": outcome });
-                Ok(if execution.images.is_empty() {
-                    ToolOutput::Value(value)
-                } else {
-                    ToolOutput::Images(value, execution.images)
-                })
-            }
-        }
-    }
-
     fn stop_workers(&mut self) {
         self.frontend_cancel.store(true, Ordering::Relaxed);
         if let Some(active) = self.discovery.take() {
@@ -1593,18 +758,6 @@ impl HostRuntime {
         self.ajas.stop();
         for thread in self.frontend_calls.drain(..) {
             let _ = thread.join();
-        }
-    }
-
-    fn set_status(&mut self, status: &str, detail: &str) {
-        if self.status.0 != status || self.status.1 != detail {
-            let phase_changed = self.status.0 != status;
-            self.status = (status.to_string(), detail.to_string());
-            if phase_changed {
-                self.emit_state(None);
-            } else {
-                (self.emit)(json!({ "event": "activity", "status_detail": detail }));
-            }
         }
     }
 }
@@ -1763,17 +916,6 @@ fn is_recoverable_llm_error(err: &str) -> bool {
     err.starts_with("网络请求失败") || err.starts_with("等待 LLM 响应失败")
 }
 
-fn detect_local_tz() -> String {
-    Command::new("/bin/date")
-        .arg("+%Z (%z)")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "UTC (+0000)".into())
-}
-
 fn resolve_resources_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let macos_dir = exe.parent()?;
@@ -1782,6 +924,17 @@ fn resolve_resources_dir() -> Option<PathBuf> {
     }
     let resources = macos_dir.parent()?.join("Resources");
     resources.is_dir().then_some(resources)
+}
+
+fn detect_local_tz() -> String {
+    Command::new("/bin/date")
+        .arg("+%Z (%z)")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "UTC (+0000)".into())
 }
 
 enum LockError {
@@ -1826,7 +979,11 @@ fn lock_core_dir(core_dir: &Path) -> Result<fs::File, LockError> {
 mod tests {
     use super::*;
     use crate::config::{CapabilityConfig, CapabilityTransport, ModelRef, ProviderKind};
-    use crate::llm::{messages_bytes, ModelReply};
+    use crate::context::messages_bytes;
+    use crate::hands::ANSWER_WITH_RECEIPT;
+    use crate::llm::{ModelReply, ToolCall, ToolOutput};
+    use crate::state::concern;
+    use crate::tool::ToolSpec;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -1859,9 +1016,49 @@ mod tests {
         }
     }
 
+    fn open_runtime(data_dir: impl Into<PathBuf>, brain: Arc<dyn Brain>) -> HostRuntime {
+        HostRuntime::open_with_brain(data_dir.into(), brain, Arc::new(|_| {})).unwrap()
+    }
+
+    fn open_with_events(
+        data_dir: impl Into<PathBuf>,
+        brain: Arc<dyn Brain>,
+        events: &Arc<Mutex<Vec<Value>>>,
+    ) -> HostRuntime {
+        let sink = Arc::clone(events);
+        HostRuntime::open_with_brain(
+            data_dir.into(),
+            brain,
+            Arc::new(move |event| sink.lock().unwrap().push(event)),
+        )
+        .unwrap()
+    }
+
+    fn open_recording(
+        data_dir: impl Into<PathBuf>,
+        brain: Arc<dyn Brain>,
+    ) -> (HostRuntime, Arc<Mutex<Vec<Value>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rt = open_with_events(data_dir, brain, &events);
+        (rt, events)
+    }
+
     struct MockBrain {
         judge_calls: AtomicUsize,
         mode: &'static str,
+    }
+
+    impl MockBrain {
+        fn new(mode: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                judge_calls: AtomicUsize::new(0),
+                mode,
+            })
+        }
+
+        fn chat() -> Arc<Self> {
+            Self::new("chat")
+        }
     }
 
     impl Brain for MockBrain {
@@ -1892,14 +1089,6 @@ mod tests {
             }
             Ok(text_reply("你好，我在。"))
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     fn configured(capabilities: Vec<CapabilityConfig>) -> HostConfig {
@@ -1926,18 +1115,8 @@ mod tests {
     #[test]
     fn user_turn_records_stream_and_runs_multiple_turns() {
         let dir = tempfile::tempdir().unwrap();
-        let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_sink = events.clone();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain.clone(),
-            Arc::new(move |ev| events_sink.lock().unwrap().push(ev)),
-        )
-        .unwrap();
+        let brain = MockBrain::chat();
+        let (mut rt, events) = open_recording(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![]));
         rt.handle_user_message("你好");
 
@@ -1966,18 +1145,7 @@ mod tests {
     #[test]
     fn history_pages_older_items_with_receipts_and_dismiss_wake_records_notice() {
         let dir = tempfile::tempdir().unwrap();
-        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let sink = events.clone();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let rt = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain,
-            Arc::new(move |ev| sink.lock().unwrap().push(ev)),
-        )
-        .unwrap();
+        let (rt, events) = open_recording(dir.path().join("eja"), MockBrain::chat());
         let notice = rt.eja.notice(Source::World, "旧通知").unwrap();
         for index in 0..5 {
             rt.eja.keep(None, format!("挂念 {index}")).unwrap();
@@ -2060,18 +1228,7 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "mcp",
-        });
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&events);
-        let mut rt = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain,
-            Arc::new(move |event| sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let (mut rt, events) = open_recording(dir.path().join("eja"), MockBrain::new("mcp"));
         rt.save_config(configured(vec![
             CapabilityConfig {
                 id: "demo".into(),
@@ -2110,7 +1267,7 @@ for line in sys.stdin:
         assert!(snap.capability_statuses[2].connected);
         assert_eq!(snap.capability_statuses[2].tools[0].capability, "cap.plug");
         assert_eq!(
-            rt.prepare_capability("cap.plug", None)
+            capabilities::prepare_from_pool(&rt.hands, "cap.plug", None)
                 .unwrap()
                 .execute(
                     &rt.sandbox,
@@ -2164,14 +1321,6 @@ for line in sys.stdin:
             }
             Ok(text_reply("收到"))
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     #[test]
@@ -2180,9 +1329,7 @@ for line in sys.stdin:
         let brain = Arc::new(WindowRecordingBrain {
             windows: Mutex::new(Vec::new()),
         });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         let mut cfg = configured(vec![]);
         cfg.window_max_bytes = Some(900);
         rt.save_config(cfg);
@@ -2202,9 +1349,7 @@ for line in sys.stdin:
         drop(rt);
 
         // Reopen runtime and verify persisted anchor starts cleanly with the open concern snapshot.
-        let mut restarted =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut restarted = open_runtime(dir.path().join("eja"), brain.clone());
         restarted.handle_user_message("重启后第一轮");
 
         let windows = brain.windows.lock().unwrap();
@@ -2237,14 +1382,6 @@ for line in sys.stdin:
             }
             Ok(tool_reply("r1", "release", json!({ "concern": 99999 })))
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     #[test]
@@ -2253,9 +1390,7 @@ for line in sys.stdin:
         let brain = Arc::new(SelfHealingBrain {
             seen_error: Mutex::new(None),
         });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![]));
 
         rt.handle_user_message("测试自纠");
@@ -2270,13 +1405,7 @@ for line in sys.stdin:
     #[test]
     fn split_config_and_capabilities_and_preserve_state_on_invalid_capabilities_json() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), MockBrain::chat());
         rt.save_config(configured(vec![]));
 
         let core_config = HostConfig::config_path(&dir.path().join("ai.eja.kernel"));
@@ -2303,12 +1432,7 @@ for line in sys.stdin:
     #[test]
     fn redacts_api_key_in_state_and_preserves_it_on_empty_save() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {})).unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), MockBrain::chat());
         let mut cfg = configured(vec![]);
         cfg.providers[0].api_key = "sk-top-secret".into();
         rt.save_config(cfg);
@@ -2365,23 +1489,12 @@ for line in sys.stdin:
                     .contains("能力已关闭"));
                 Ok(text_reply("已关闭"))
             }
-
-            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
-                unreachable!()
-            }
         }
 
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
         let brain = Arc::new(SwitchingBrain(Mutex::new(Some(tx))));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let received = Arc::clone(&events);
-        let mut rt = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain,
-            Arc::new(move |event| received.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let (mut rt, events) = open_recording(dir.path().join("eja"), brain);
         let enabled = serde_json::from_value(json!({"id":"toggle","name":"Toggle",
             "transport":{"type":"exec","command":"/bin/cat"}}))
         .unwrap();
@@ -2406,12 +1519,8 @@ for line in sys.stdin:
     fn background_report_is_delivered_once_without_becoming_tool_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let report = "未经工具验证的后台声明";
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![Ok(text_reply(report))]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut host =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {})).unwrap();
+        let brain = ScriptedBrain::new(vec![Ok(text_reply(report))]);
+        let mut host = open_runtime(dir.path().join("eja"), brain);
         host.save_config(configured(vec![]));
 
         let ToolOutput::Value(dispatched) = host
@@ -2450,13 +1559,8 @@ for line in sys.stdin:
     #[test]
     fn cancel_queued_before_the_first_turn_does_not_cancel_it() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut host =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = MockBrain::chat();
+        let mut host = open_runtime(dir.path().join("eja"), brain.clone());
         host.save_config(configured(vec![]));
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(HostCommand::Cancel)).unwrap();
@@ -2496,17 +1600,11 @@ for line in sys.stdin:
                 }
                 Ok(text_reply("收到补充"))
             }
-
-            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
-                unreachable!()
-            }
         }
 
         let dir = tempfile::tempdir().unwrap();
         let brain = Arc::new(CancellingBrain(Mutex::new(None), AtomicUsize::new(0)));
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![CapabilityConfig::builtin_shell()]));
         let (tx, rx) = mpsc::channel();
         *brain.0.lock().unwrap() = Some(tx);
@@ -2548,7 +1646,7 @@ for line in sys.stdin:
     #[test]
     fn queued_oauth_events_cannot_settle_a_replacement_flow() {
         let dir = tempfile::tempdir().unwrap();
-        let mut rt = HostRuntime::open(dir.path().join("eja"), Arc::new(|_| {})).unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), MockBrain::chat());
         let old = Arc::new(AtomicBool::new(true));
         let current = Arc::new(AtomicBool::new(false));
         rt.oauth_cancels.insert("http".into(), Arc::clone(&current));
@@ -2574,19 +1672,13 @@ for line in sys.stdin:
     #[test]
     fn detects_kernel_upgrade_and_emits_world_notice_once() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = MockBrain::chat();
+        let rt = open_runtime(dir.path().join("eja"), brain.clone());
         assert!(rt.snapshot().stream.is_empty());
         state::set_kernel_version_for_test(&rt.eja, "0.9.0").unwrap();
         drop(rt);
 
-        let upgraded =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {})).unwrap();
+        let upgraded = open_runtime(dir.path().join("eja"), brain);
         assert!(upgraded
             .snapshot()
             .stream
@@ -2597,20 +1689,15 @@ for line in sys.stdin:
     #[test]
     fn rejects_second_instance_on_same_data_dir_until_first_drops() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let rt1 =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = MockBrain::chat();
+        let rt1 = open_runtime(dir.path().join("eja"), brain.clone());
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink_events = Arc::clone(&events);
+        let sink = Arc::clone(&events);
         let second = HostRuntime::open_with_brain(
             dir.path().join("eja"),
             brain.clone(),
-            Arc::new(move |val| sink_events.lock().unwrap().push(val)),
+            Arc::new(move |value| sink.lock().unwrap().push(value)),
         );
         assert!(matches!(second, Err(OpenError::AlreadyRunning)));
         assert!(events
@@ -2620,21 +1707,17 @@ for line in sys.stdin:
             .any(|v| v["event"] == "already_running"));
 
         drop(rt1);
-        assert!(
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {}),).is_ok()
-        );
+        let reopened =
+            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {}));
+        assert!(reopened.is_ok());
     }
 
     #[test]
     fn restart_reconciles_unfinished_actions_once() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("eja");
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let rt = HostRuntime::open_with_brain(data_dir.clone(), brain.clone(), Arc::new(|_| {}))
-            .unwrap();
+        let brain = MockBrain::chat();
+        let rt = open_runtime(data_dir.clone(), brain.clone());
         let dangling = rt
             .eja
             .act(
@@ -2645,8 +1728,7 @@ for line in sys.stdin:
             .unwrap();
         drop(rt);
 
-        let rt = HostRuntime::open_with_brain(data_dir.clone(), brain.clone(), Arc::new(|_| {}))
-            .unwrap();
+        let rt = open_runtime(data_dir.clone(), brain.clone());
         let snap = rt.snapshot();
         assert!(snap.stream.iter().any(|item| {
             item.id == dangling.id
@@ -2658,13 +1740,22 @@ for line in sys.stdin:
         let rev_after_first = rt.eja.revision().unwrap();
         drop(rt);
 
-        let reopened = HostRuntime::open_with_brain(data_dir, brain, Arc::new(|_| {})).unwrap();
+        let reopened = open_runtime(data_dir, brain);
         assert_eq!(reopened.eja.revision().unwrap(), rev_after_first);
     }
 
     struct ScriptedBrain {
         replies: Mutex<Vec<Result<ModelReply, String>>>,
         seen_windows: Mutex<Vec<Vec<Value>>>,
+    }
+
+    impl ScriptedBrain {
+        fn new(replies: Vec<Result<ModelReply, String>>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                seen_windows: Mutex::new(Vec::new()),
+            })
+        }
     }
 
     impl Brain for ScriptedBrain {
@@ -2679,26 +1770,13 @@ for line in sys.stdin:
             self.seen_windows.lock().unwrap().push(messages.to_vec());
             self.replies.lock().unwrap().remove(0)
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     #[test]
     fn due_wake_persists_pending_across_unconfigured_restart_and_resumes_on_config() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = MockBrain::chat();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(HostConfig {
             providers: Vec::new(),
             judge: ModelRef::default(),
@@ -2722,14 +1800,7 @@ for line in sys.stdin:
         assert_eq!(brain.judge_calls.load(Ordering::SeqCst), 0);
         drop(rt);
 
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&events);
-        let mut restarted = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain.clone(),
-            Arc::new(move |event| sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let (mut restarted, events) = open_recording(dir.path().join("eja"), brain.clone());
         assert!(restarted.has_pending_trigger());
         restarted.save_config(configured(vec![]));
         assert!(!restarted.has_pending_trigger());
@@ -2741,9 +1812,7 @@ for line in sys.stdin:
             .any(|event| event["event"] == "notify" && event["body"] == "你好，我在。"));
         drop(restarted);
 
-        let mut settled =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut settled = open_runtime(dir.path().join("eja"), brain.clone());
         assert!(!settled.has_pending_trigger());
         settled.process_pending_turn();
         assert_eq!(brain.judge_calls.load(Ordering::SeqCst), 1);
@@ -2754,22 +1823,17 @@ for line in sys.stdin:
         for restart in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let data_dir = dir.path().join("eja");
-            let brain = Arc::new(ScriptedBrain {
-                replies: Mutex::new(vec![
-                    Ok(tool_reply(
-                        "inspect",
-                        "shell",
-                        json!({"command": "cat fixture.txt"}),
-                    )),
-                    Err("HTTP 503: temporary after tool execution".into()),
-                    Ok(text_reply("恢复完成")),
-                    Ok(text_reply("下一轮完成")),
-                ]),
-                seen_windows: Mutex::new(Vec::new()),
-            });
-            let mut rt =
-                HostRuntime::open_with_brain(data_dir.clone(), brain.clone(), Arc::new(|_| {}))
-                    .unwrap();
+            let brain = ScriptedBrain::new(vec![
+                Ok(tool_reply(
+                    "inspect",
+                    "shell",
+                    json!({"command": "cat fixture.txt"}),
+                )),
+                Err("HTTP 503: temporary after tool execution".into()),
+                Ok(text_reply("恢复完成")),
+                Ok(text_reply("下一轮完成")),
+            ]);
+            let mut rt = open_runtime(data_dir.clone(), brain.clone());
             fs::write(data_dir.join("fixture.txt"), "RETRY_RECEIPT_MARKER").unwrap();
             rt.save_config(configured(vec![]));
             rt.handle_user_message("读取文件");
@@ -2778,8 +1842,7 @@ for line in sys.stdin:
 
             if restart {
                 drop(rt);
-                rt = HostRuntime::open_with_brain(data_dir, brain.clone(), Arc::new(|_| {}))
-                    .unwrap();
+                rt = open_runtime(data_dir, brain.clone());
                 rt.process_pending_turn();
             } else {
                 rt.retry_at = Some(Instant::now());
@@ -2806,18 +1869,13 @@ for line in sys.stdin:
     #[test]
     fn intentional_silence_settles_and_recoverable_failure_retries_without_replaying_actions() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![
-                Ok(text_reply("   ")),
-                Err("HTTP 503: temporary".into()),
-                Err("HTTP 503: still down".into()),
-                Ok(text_reply("恢复完成")),
-            ]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = ScriptedBrain::new(vec![
+            Ok(text_reply("   ")),
+            Err("HTTP 503: temporary".into()),
+            Err("HTTP 503: still down".into()),
+            Ok(text_reply("恢复完成")),
+        ]);
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![]));
         rt.handle_user_message("保持沉默测试");
         assert!(!rt.has_pending_trigger());
@@ -2839,9 +1897,7 @@ for line in sys.stdin:
             .unwrap();
         drop(rt);
 
-        let mut restarted =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut restarted = open_runtime(dir.path().join("eja"), brain.clone());
         assert!(restarted.has_pending_trigger());
         restarted.process_pending_turn();
         assert!(!restarted.has_pending_trigger());
@@ -2863,24 +1919,14 @@ for line in sys.stdin:
     #[test]
     fn max_steps_and_unrecoverable_failures_settle_trigger_without_blocking_later_turns() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![
-                Ok(tool_reply("s1", "search", json!({ "cue": "咖啡" }))),
-                Ok(tool_reply("s2", "search", json!({ "cue": "老地方" }))),
-                Ok(text_reply("G1 之后正常回复")),
-                Err("HTTP 400: invalid_request_error".into()),
-                Ok(text_reply("400 之后正常回复")),
-            ]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let sink = Arc::clone(&events);
-        let mut rt = HostRuntime::open_with_brain(
-            dir.path().join("eja"),
-            brain.clone(),
-            Arc::new(move |event| sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let brain = ScriptedBrain::new(vec![
+            Ok(tool_reply("s1", "search", json!({ "cue": "咖啡" }))),
+            Ok(tool_reply("s2", "search", json!({ "cue": "老地方" }))),
+            Ok(text_reply("G1 之后正常回复")),
+            Err("HTTP 400: invalid_request_error".into()),
+            Ok(text_reply("400 之后正常回复")),
+        ]);
+        let (mut rt, events) = open_recording(dir.path().join("eja"), brain.clone());
         let mut cfg = configured(vec![]);
         cfg.max_steps = Some(2);
         rt.save_config(cfg);
@@ -2919,12 +1965,7 @@ for line in sys.stdin:
     #[test]
     fn partial_save_config_preserves_other_domain() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain, Arc::new(|_| {})).unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), MockBrain::chat());
         let mut cfg = configured(vec![]);
         cfg.providers[0].api_key = "sk-keep-me".into();
         cfg.max_steps = Some(7);
@@ -3002,14 +2043,6 @@ for line in sys.stdin:
             }
             Ok(text_reply("done"))
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     #[test]
@@ -3019,9 +2052,7 @@ for line in sys.stdin:
             max_seen_bytes: Mutex::new(0),
             step: AtomicUsize::new(0),
         });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         let mut cfg = configured(vec![]);
         cfg.window_max_bytes = Some(4096);
         rt.save_config(cfg);
@@ -3092,14 +2123,6 @@ for line in sys.stdin:
                 _ => Ok(text_reply("finished")),
             }
         }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            model: &str,
-        ) -> Result<String, String> {
-            Ok(format!("ok:{model}"))
-        }
     }
 
     #[test]
@@ -3111,12 +2134,7 @@ for line in sys.stdin:
                 mode,
                 step: AtomicUsize::new(0),
             });
-            let mut rt = HostRuntime::open_with_brain(
-                dir.path().join("eja"),
-                brain.clone(),
-                Arc::new(|_| {}),
-            )
-            .unwrap();
+            let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
             let mut cfg = configured(vec![]);
             cfg.window_max_bytes = Some(2048);
             rt.save_config(cfg);
@@ -3157,9 +2175,7 @@ for line in sys.stdin:
             mode: "read_large_fact",
             step: AtomicUsize::new(0),
         });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![]));
         let fact_id = rt.eja.notice(Source::World, &big).unwrap();
         assert_eq!(fact_id, 1);
@@ -3181,12 +2197,7 @@ for line in sys.stdin:
                 mode: "read_paginated",
                 step: AtomicUsize::new(0),
             });
-            let mut small_rt = HostRuntime::open_with_brain(
-                small_dir.path().join("eja"),
-                small_brain.clone(),
-                Arc::new(|_| {}),
-            )
-            .unwrap();
+            let mut small_rt = open_runtime(small_dir.path().join("eja"), small_brain.clone());
             let mut cfg = configured(vec![]);
             cfg.window_max_bytes = Some(8192);
             cfg.providers[0].kind = kind;
@@ -3224,25 +2235,21 @@ for line in sys.stdin:
     fn silent_turn_persists_the_wake_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("eja");
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![
-                Ok(tool_reply(
-                    "w",
-                    "wake",
-                    json!({"delay_seconds": 3600, "reason": "once"}),
-                )),
-                Ok(text_reply("")),
-            ]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(data.clone(), brain.clone(), Arc::new(|_| {})).unwrap();
+        let brain = ScriptedBrain::new(vec![
+            Ok(tool_reply(
+                "w",
+                "wake",
+                json!({"delay_seconds": 3600, "reason": "once"}),
+            )),
+            Ok(text_reply("")),
+        ]);
+        let mut rt = open_runtime(data.clone(), brain.clone());
         rt.save_config(configured(vec![]));
         rt.handle_user_message("请预约一次，随后保持沉默");
         assert!(!rt.has_pending_trigger());
         assert_eq!(watch::pending_wakes(&rt.eja).unwrap().len(), 1);
         drop(rt);
-        let mut rt = HostRuntime::open_with_brain(data, brain.clone(), Arc::new(|_| {})).unwrap();
+        let mut rt = open_runtime(data, brain.clone());
         rt.process_pending_turn();
         assert_eq!(watch::pending_wakes(&rt.eja).unwrap().len(), 1);
         assert_eq!(brain.seen_windows.lock().unwrap().len(), 2);
@@ -3251,13 +2258,8 @@ for line in sys.stdin:
     #[test]
     fn unusable_window_keeps_the_request_until_configuration_recovers() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![Ok(text_reply("seen"))]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = ScriptedBrain::new(vec![Ok(text_reply("seen"))]);
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         let mut cfg = configured(vec![]);
         cfg.window_max_bytes = Some(1);
         rt.save_config(cfg);
@@ -3276,13 +2278,8 @@ for line in sys.stdin:
     #[test]
     fn simultaneous_wakes_each_reach_the_model_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![Ok(text_reply("first")), Ok(text_reply("second"))]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = ScriptedBrain::new(vec![Ok(text_reply("first")), Ok(text_reply("second"))]);
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         let mut cfg = configured(vec![]);
         cfg.window_max_bytes = Some(2048);
         rt.save_config(cfg);
@@ -3320,13 +2317,8 @@ for line in sys.stdin:
         eja.keep(None, "later concern").unwrap();
         state::save_anchor(&eja, 1).unwrap();
         drop(eja);
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![Ok(text_reply(""))]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(dir.path().join("eja"), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = ScriptedBrain::new(vec![Ok(text_reply(""))]);
+        let mut rt = open_runtime(dir.path().join("eja"), brain.clone());
         rt.save_config(configured(vec![]));
         assert!(brain.seen_windows.lock().unwrap()[0]
             .iter()
@@ -3352,12 +2344,8 @@ for line in sys.stdin:
         let core_root = TrustedDir::open(&core_dir).unwrap();
         configured(vec![]).save_models(&core_root).unwrap();
 
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "chat",
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(data_dir, brain.clone(), Arc::new(|_| {})).unwrap();
+        let brain = MockBrain::chat();
+        let mut rt = open_runtime(data_dir, brain.clone());
         assert!(rt.has_pending_trigger());
         rt.process_pending_turn();
         assert_eq!(brain.judge_calls.load(Ordering::SeqCst), 1);
@@ -3369,41 +2357,30 @@ for line in sys.stdin:
     fn registered_check_drives_silent_watch_and_verified_release_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("eja");
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![
-                Ok(tool_reply(
-                    "register",
-                    "promote_tool",
-                    json!({
-                        "name":"ready", "file":"status.txt", "equals":"ready"
-                    }),
-                )),
-                Ok(tool_reply(
-                    "keep",
-                    "keep",
-                    json!({"text":"等状态就绪","checker":"ready"}),
-                )),
-                Ok(tool_reply(
-                    "wake",
-                    "wake",
-                    json!({
-                        "delay_seconds":10, "reason":"检查状态", "guard_tool":"ready","max_checks":3
-                    }),
-                )),
-                Ok(text_reply("已守望")),
-            ]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
+        let brain = ScriptedBrain::new(vec![
+            Ok(tool_reply(
+                "register",
+                "promote_tool",
+                json!({
+                    "name":"ready", "file":"status.txt", "equals":"ready"
+                }),
+            )),
+            Ok(tool_reply(
+                "keep",
+                "keep",
+                json!({"text":"等状态就绪","checker":"ready"}),
+            )),
+            Ok(tool_reply(
+                "wake",
+                "wake",
+                json!({
+                    "delay_seconds":10, "reason":"检查状态", "guard_tool":"ready","max_checks":3
+                }),
+            )),
+            Ok(text_reply("已守望")),
+        ]);
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let open = || {
-            let sink = events.clone();
-            HostRuntime::open_with_brain(
-                data.clone(),
-                brain.clone(),
-                Arc::new(move |event| sink.lock().unwrap().push(event)),
-            )
-            .unwrap()
-        };
+        let open = || open_with_events(data.clone(), brain.clone(), &events);
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(100));
         let open_subject = || {
             let clock = clock.clone();
@@ -3527,77 +2504,67 @@ for line in sys.stdin:
     fn predicate_checks_wake_dedup_cancel_and_silent_proactive_settlement() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("eja");
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(vec![
-                // Turn 1: register `not_equals: ""` check on inbox.md, keep concern, revise concern,
-                // schedule two wakes with same reason (second replaces first), schedule a test wake and cancel it,
-                // and schedule guarded wake on `inbox_nonempty`.
-                Ok(tool_reply(
-                    "p1",
-                    "promote_tool",
-                    json!({
-                        "name": "inbox_nonempty",
-                        "file": "inbox.md",
-                        "not_equals": "",
-                        "contains": "紧急"
-                    }),
-                )),
-                Ok(tool_reply(
-                    "k1",
-                    "keep",
-                    json!({ "text": "守望 inbox.md 紧急消息", "checker": "inbox_nonempty" }),
-                )),
-                Ok(tool_reply(
-                    "k2",
-                    "keep",
-                    json!({
-                        "concern": 2,
-                        "text": "守望 inbox.md 紧急消息（已激活）\n验收规则：inbox_nonempty"
-                    }),
-                )),
-                Ok(tool_reply(
-                    "w1",
-                    "wake",
-                    json!({ "delay_seconds": 60, "reason": "提醒喝水" }),
-                )),
-                Ok(tool_reply(
-                    "w2",
-                    "wake",
-                    json!({ "delay_seconds": 120, "reason": "提醒喝水" }),
-                )),
-                Ok(tool_reply(
-                    "w_tmp",
-                    "wake",
-                    json!({ "delay_seconds": 86400, "reason": "校准测试" }),
-                )),
-                Ok(tool_reply(
-                    "w_cancel",
-                    "wake",
-                    json!({ "delay_seconds": 0, "reason": "校准测试" }),
-                )),
-                Ok(tool_reply(
-                    "w_guard",
-                    "wake",
-                    json!({
-                        "delay_seconds": 10,
-                        "reason": "守望 inbox",
-                        "guard_tool": "inbox_nonempty",
-                        "max_checks": 5
-                    }),
-                )),
-                Ok(text_reply("已部署静默守望")),
-            ]),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let sink = events.clone();
+        let brain = ScriptedBrain::new(vec![
+            // Turn 1: register `not_equals: ""` check on inbox.md, keep concern, revise concern,
+            // schedule two wakes with same reason (second replaces first), schedule a test wake and cancel it,
+            // and schedule guarded wake on `inbox_nonempty`.
+            Ok(tool_reply(
+                "p1",
+                "promote_tool",
+                json!({
+                    "name": "inbox_nonempty",
+                    "file": "inbox.md",
+                    "not_equals": "",
+                    "contains": "紧急"
+                }),
+            )),
+            Ok(tool_reply(
+                "k1",
+                "keep",
+                json!({ "text": "守望 inbox.md 紧急消息", "checker": "inbox_nonempty" }),
+            )),
+            Ok(tool_reply(
+                "k2",
+                "keep",
+                json!({
+                    "concern": 2,
+                    "text": "守望 inbox.md 紧急消息（已激活）\n验收规则：inbox_nonempty"
+                }),
+            )),
+            Ok(tool_reply(
+                "w1",
+                "wake",
+                json!({ "delay_seconds": 60, "reason": "提醒喝水" }),
+            )),
+            Ok(tool_reply(
+                "w2",
+                "wake",
+                json!({ "delay_seconds": 120, "reason": "提醒喝水" }),
+            )),
+            Ok(tool_reply(
+                "w_tmp",
+                "wake",
+                json!({ "delay_seconds": 86400, "reason": "校准测试" }),
+            )),
+            Ok(tool_reply(
+                "w_cancel",
+                "wake",
+                json!({ "delay_seconds": 0, "reason": "校准测试" }),
+            )),
+            Ok(tool_reply(
+                "w_guard",
+                "wake",
+                json!({
+                    "delay_seconds": 10,
+                    "reason": "守望 inbox",
+                    "guard_tool": "inbox_nonempty",
+                    "max_checks": 5
+                }),
+            )),
+            Ok(text_reply("已部署静默守望")),
+        ]);
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000));
-        let mut rt = HostRuntime::open_with_brain(
-            data.clone(),
-            brain.clone(),
-            Arc::new(move |event| sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let (mut rt, events) = open_recording(data.clone(), brain.clone());
         let clock_ref = clock.clone();
         rt.eja = eja::open(dir.path().join("ai.eja.kernel/subject.db"))
             .unwrap()
@@ -3881,13 +2848,8 @@ for line in sys.stdin:
 
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("eja");
-        let brain = Arc::new(ScriptedBrain {
-            replies: Mutex::new(Vec::new()),
-            seen_windows: Mutex::new(Vec::new()),
-        });
-        let mut rt =
-            HostRuntime::open_with_brain(data_dir.clone(), brain.clone(), Arc::new(|_| {}))
-                .unwrap();
+        let brain = ScriptedBrain::new(Vec::new());
+        let mut rt = open_runtime(data_dir.clone(), brain.clone());
 
         let mut headers = std::collections::BTreeMap::new();
         headers.insert("X-OAuth-Client-Id".into(), "cli_test".into());
@@ -4038,19 +3000,8 @@ elif args.get("action") == "read":
         )
         .unwrap();
 
-        let brain = Arc::new(MockBrain {
-            judge_calls: AtomicUsize::new(0),
-            mode: "simple",
-        });
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&events);
         let data_dir = dir.path().join("eja");
-        let mut rt = HostRuntime::open_with_brain(
-            data_dir.clone(),
-            brain,
-            Arc::new(move |event| sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+        let (mut rt, events) = open_recording(data_dir.clone(), MockBrain::new("simple"));
 
         let make_desk = |enabled: bool| CapabilityConfig {
             id: "desk".into(),

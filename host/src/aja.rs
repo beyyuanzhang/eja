@@ -1,7 +1,8 @@
 use crate::config::ProviderConfig;
+use crate::context::{messages_bytes, msg_bytes};
 use crate::hands::activity_label;
 use crate::http::truncate_utf8;
-use crate::llm::{expire_tool_images, messages_bytes, msg_bytes, tool_messages, Brain, ToolOutput};
+use crate::llm::{expire_tool_images, tool_messages, Brain, ToolOutput};
 use crate::runtime::EventSink;
 use crate::tool::{ToolExecution, ToolSpec};
 use eja_core::{Id, Timestamp};
@@ -376,14 +377,6 @@ mod tests {
                     message: Value::Null,
                 })
             }
-        }
-
-        fn test_connection(
-            &self,
-            _provider: &ProviderConfig,
-            _model: &str,
-        ) -> Result<String, String> {
-            Ok("ok".into())
         }
     }
 

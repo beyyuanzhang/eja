@@ -1,5 +1,6 @@
 mod aja;
 mod config;
+mod context;
 mod daemon;
 mod hands;
 mod http;

@@ -304,10 +304,6 @@ mod tests {
                     calls: vec![],
                 })
             }
-
-            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
-                unreachable!()
-            }
         }
 
         let tmp = tempfile::tempdir().unwrap();
@@ -384,9 +380,6 @@ mod tests {
                 _: &[ToolSpec],
             ) -> Result<ModelReply, String> {
                 Err("模型不可用".into())
-            }
-            fn test_connection(&self, _: &ProviderConfig, _: &str) -> Result<String, String> {
-                unreachable!()
             }
         }
 

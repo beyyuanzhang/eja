@@ -4,7 +4,8 @@
 
 - `Sources/ejaLauncher/` starts the app, loads the interface, and selects the data directory.
 - `Sources/ejaClient/` communicates with the host and supports live interface updates.
-- `Sources/ejaApp/` contains the SwiftUI chat interface, model settings, and capability controls.
+- `Sources/ejaApp/Shell/` is the installed shell: process, menu bar, notifications, and the daemon connection.
+- `Sources/ejaApp/Surface/` is the customizable SwiftUI interface.
 
 ## Build and run
 
@@ -25,7 +26,7 @@ The packaging script requires Python 3.10 or later. It creates a virtual environ
 
 ## Customize the interface
 
-From the app's data directory, run `ui/apply.sh --init` to get a starting copy. Edit `ui/Sources/ejaApp` and run `ui/apply.sh` to build and enable it. eja uses the client and build template from the installed app. App updates rebuild the enabled interface and fall back to the bundled interface if the build fails.
+From the app's data directory, run `ui/apply.sh --init`. Edit `ui/Sources/ejaSurface` and run `ui/apply.sh`. The shell always comes from the installed app. `ui/.base` is the parent snapshot used to merge an app update: a file only you changed stays yours, a file only the factory changed is inherited, and if both changed, your source and parent stay put and eja falls back to the factory interface. An older `ui/Sources/ejaApp` tree is migrated and kept in `ui/Sources/ejaApp.previous`; its `ejaApp.swift`, `Shell/`, `Root.swift`, and `ContentView.swift` are not compiled, and the bundled shell and surface entry points are used instead.
 
 ## Run the development build
 
