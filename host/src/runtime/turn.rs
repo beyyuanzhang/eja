@@ -1,4 +1,5 @@
 //! Turn execution: model exchange, tool dispatch, cancellation, and settlement.
+use super::background::{self, BackgroundRuntime};
 use super::capabilities;
 use super::{
     is_recoverable_llm_error, normalize_reply_text, HostCommand, HostRuntime, KERNEL_VERSION,
@@ -8,6 +9,7 @@ use crate::aja::{AjaSpawnRequest, DispatchRequest, MAX_TASK_TEXT_BYTES};
 use crate::config::ProviderKind;
 use crate::context::{apply_tool_exchange, project_window};
 use crate::hands::{activity_label, format_local_unix, Hands, ANSWER_WITH_RECEIPT};
+use crate::http::truncate_utf8;
 use crate::llm::{expire_tool_images, tool_messages, ToolCall, ToolOutput, MIN_WINDOW_BYTES};
 use crate::runtime::recall;
 use crate::state::{self, concern, watch};
@@ -15,7 +17,6 @@ use crate::tool::{ToolSpec, ToolTarget};
 use eja_core::{Fact, Id, Outcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::{atomic::Ordering, mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -62,19 +63,43 @@ impl HostRuntime {
         })
     }
 
-    pub(super) fn dispatch_aja(&mut self, args: &Value) -> eja_core::Result<ToolOutput> {
+    pub(super) fn dispatch_aja(
+        &mut self,
+        trigger_id: Id,
+        args: &Value,
+    ) -> eja_core::Result<ToolOutput> {
         let request = DispatchRequest::deserialize(args)
             .map_err(|err| eja_core::Error::Invalid(format!("dispatch 参数无效：{err}")))?;
-        let title = request.title.trim();
-        let goal = request.goal.trim();
+        let title = request.title.trim().to_string();
+        let goal = request.goal.trim().to_string();
+        let mut context = request.context.unwrap_or_default().trim().to_string();
         if title.is_empty() || goal.is_empty() {
             return Err(eja_core::Error::Invalid(
                 "dispatch 需要非空的 title 和 goal".into(),
             ));
         }
-        let context = request.context.unwrap_or_default().trim();
         if title.len() > 256 || goal.len() + context.len() > MAX_TASK_TEXT_BYTES {
             return Err(eja_core::Error::Invalid("后台任务标题或上下文过长".into()));
+        }
+        if trigger_id > 0 {
+            let trigger = self.eja.read(trigger_id)?;
+            let fact = serde_json::to_string(&trigger.fact)
+                .map_err(|err| eja_core::Error::Storage(err.to_string()))?;
+            let base_len = "目标：\n任务详情：\n".len() + title.len() + goal.len();
+            let reserve = 512usize;
+            let window = self.config.window_max_bytes();
+            let header = format!(
+                "\n\n本轮触发事实 #{trigger_id}（完整对话可在共享日志中用 read/search 查阅）：\n"
+            );
+            let used = base_len + context.len() + reserve;
+            if window > used + header.len() + 64 {
+                context.push_str(&header);
+                context.push_str(&truncate_utf8(&fact, window - used - header.len()));
+            } else if window > used + 64 {
+                context.push_str(&format!(
+                    "\n\n本轮触发事实：#{trigger_id}（可用 read 读取）"
+                ));
+            }
         }
         let Some((provider, model)) = self.config.resolve_judge() else {
             return Err(eja_core::Error::Invalid("尚未配置可用的 LLM 模型".into()));
@@ -85,35 +110,6 @@ impl HostRuntime {
             .lock()
             .map(|hands| hands.worker_tools())
             .unwrap_or_default();
-        let tool_map: HashMap<String, ToolSpec> = worker_tools
-            .iter()
-            .map(|spec| (spec.name.clone(), spec.clone()))
-            .collect();
-        let hands = Arc::clone(&self.hands);
-        let sandbox = self.sandbox.clone();
-        let data_dir = self.data_dir.clone();
-        let emit_for_runner = Arc::clone(&self.emit);
-        let tool_runner: crate::aja::AjaToolRunner = Arc::new(move |name, tag, input, cancel| {
-            let Some(spec) = tool_map.get(name) else {
-                return Outcome::Failed(format!("未知后台工具: {name}")).into();
-            };
-            let prepared = match spec.target {
-                ToolTarget::Capability(generation) => {
-                    capabilities::prepare_from_pool(&hands, &spec.capability, Some(generation))
-                }
-                _ => Err("未知后台工具".into()),
-            };
-            let call = match prepared {
-                Ok(call) => call,
-                Err(err) => return Outcome::Failed(err).into(),
-            };
-            let scoped = sandbox.with_cancel(Arc::clone(cancel));
-            let execution = call.execute(&scoped, &data_dir, tag, input);
-            if let Some(event) = capabilities::changed_event(&call, &execution.outcome) {
-                (emit_for_runner)(event);
-            }
-            execution
-        });
         let wake_tx = self.wake_tx.clone();
         let notify_done: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(tx) = &wake_tx {
@@ -128,15 +124,28 @@ impl HostRuntime {
             local_now
         );
         // Keep an unfinished action until the worker's result is recorded in the journal.
+        let cause = (trigger_id > 0).then_some(trigger_id);
         let action = self
             .eja
-            .act(self.eja.revision()?, "dispatch", args.clone())?;
+            .transaction(|tx| tx.act_with_cause("dispatch", args.clone(), cause))?;
+        let background = Arc::new(BackgroundRuntime::new(
+            self.core_dir.path().join("subject.db"),
+            Arc::clone(&self.hands),
+            self.sandbox.clone(),
+            self.data_dir.clone(),
+            Arc::clone(&self.recall),
+            provider.kind.clone(),
+            &worker_tools,
+            Arc::clone(&self.emit),
+            action.id,
+        ));
+        let tool_runner = background.runner();
         let summary = self.ajas.spawn(
             action.id,
             AjaSpawnRequest {
-                title: title.to_string(),
-                goal: goal.to_string(),
-                context: (!context.is_empty()).then(|| context.to_string()),
+                title,
+                goal,
+                context: (!context.is_empty()).then_some(context),
                 max_steps: request.max_steps,
                 window_bytes: self.config.window_max_bytes(),
                 provider,
@@ -162,6 +171,22 @@ impl HostRuntime {
                 Ok(ToolOutput::Value(json!({ "error": message })))
             }
         }
+    }
+
+    pub(super) fn aja_status(&self, id: Option<Id>) -> eja_core::Result<ToolOutput> {
+        Ok(ToolOutput::Value(match id {
+            Some(id) => {
+                let trace = background::task_trace(&self.eja, id)
+                    .map_err(|err| eja_core::Error::Storage(err.to_string()))?;
+                match (self.ajas.get(id), trace) {
+                    (Some(aja), Some(trace)) => json!({ "aja": aja, "trace": trace }),
+                    (Some(aja), None) => json!({ "aja": aja }),
+                    (None, Some(trace)) => json!({ "aja_id": id, "trace": trace }),
+                    (None, None) => json!({ "error": format!("未找到 aja #{id}") }),
+                }
+            }
+            None => json!({ "ajas": self.ajas.summaries() }),
+        }))
     }
 
     pub(super) fn run_turn(&mut self, proactive: bool, trigger_id: Id) -> bool {
@@ -283,10 +308,9 @@ impl HostRuntime {
                     break;
                 }
                 if let (Some(trace), Some(receipt)) = (&search_turn, receipt) {
-                    if let Err(err) =
-                        self.recall
-                            .learn(&self.eja, trigger_id, trace, receipt, &provider.kind)
-                    {
+                    if let Err(err) = self.recall_lock().and_then(|mut recall| {
+                        recall.learn(&self.eja, trigger_id, trace, receipt, &provider.kind)
+                    }) {
                         self.emit_error(format!("保存检索策略失败: {err}"));
                     }
                 }
@@ -320,6 +344,7 @@ impl HostRuntime {
                     &provider.kind,
                     budget,
                     search_turn.as_mut(),
+                    trigger_id,
                 ) {
                     Err(eja_core::Error::Invalid(msg)) => {
                         Ok(ToolOutput::Value(json!({"error":msg})))
@@ -348,7 +373,10 @@ impl HostRuntime {
         }
 
         if let Some(trace) = &search_turn {
-            if let Err(err) = self.recall.settle(&self.eja, trace) {
+            if let Err(err) = self
+                .recall_lock()
+                .and_then(|recall| recall.settle(&self.eja, trace))
+            {
                 self.emit_error(format!("更新检索策略失败: {err}"));
             }
         }
@@ -374,7 +402,9 @@ impl HostRuntime {
         }
         self.set_status("idle", "在线");
         if completed {
-            self.recall.warm(&self.eja);
+            if let Ok(mut recall) = self.recall_lock() {
+                recall.warm(&self.eja);
+            }
         }
         completed
     }
@@ -386,10 +416,11 @@ impl HostRuntime {
         provider: &ProviderKind,
         budget: usize,
         trace: Option<&mut recall::SearchTurn>,
+        trigger_id: Id,
     ) -> eja_core::Result<ToolOutput> {
         match call.name.as_str() {
             "search" => self
-                .recall
+                .recall_lock()?
                 .search(
                     &self.eja,
                     call.args["cue"].as_str().unwrap_or("").trim(),
@@ -451,17 +482,8 @@ impl HostRuntime {
                 }
                 None => Err(eja_core::Error::Invalid("read 需要整数 fact".into())),
             },
-            "dispatch" => self.dispatch_aja(&call.args),
-            "aja_status" => {
-                if let Some(id) = call.args["aja_id"].as_i64() {
-                    Ok(ToolOutput::Value(match self.ajas.get(id) {
-                        Some(item) => json!({ "aja": item }),
-                        None => json!({ "error": format!("未找到 aja #{id}") }),
-                    }))
-                } else {
-                    Ok(ToolOutput::Value(json!({ "ajas": self.ajas.summaries() })))
-                }
-            }
+            "dispatch" => self.dispatch_aja(trigger_id, &call.args),
+            "aja_status" => self.aja_status(call.args["aja_id"].as_i64()),
             "aja_cancel" => match call.args["aja_id"].as_i64() {
                 Some(id) => {
                     let ok = self.ajas.cancel(id);

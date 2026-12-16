@@ -4,7 +4,7 @@ use crate::hands::activity_label;
 use crate::http::truncate_utf8;
 use crate::llm::{expire_tool_images, tool_messages, Brain, ToolOutput};
 use crate::runtime::EventSink;
-use crate::tool::{ToolExecution, ToolSpec};
+use crate::tool::ToolSpec;
 use eja_core::{Id, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,8 +28,9 @@ pub struct DispatchRequest<'a> {
     pub max_steps: NonZeroU32,
 }
 
-pub type AjaToolRunner =
-    Arc<dyn Fn(&str, &str, &Value, &Arc<AtomicBool>) -> ToolExecution + Send + Sync>;
+pub type AjaToolRunner = Arc<
+    dyn Fn(&str, &str, &Value, usize, &Arc<AtomicBool>) -> Result<ToolOutput, String> + Send + Sync,
+>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,13 +303,7 @@ fn run_worker(
             progress(step, format!("{label} ({step}/{max_steps})"));
             let tag = format!("aja-{id}-{step}-{index}");
             index += 1;
-            let execution = (req.tool_runner)(&call.name, &tag, &call.args, cancel);
-            let value = json!({ "outcome": execution.outcome });
-            Ok(if execution.images.is_empty() {
-                ToolOutput::Value(value)
-            } else {
-                ToolOutput::Images(value, execution.images)
-            })
+            (req.tool_runner)(&call.name, &tag, &call.args, budget, cancel)
         })?
         .filter(|exchange| messages_bytes(exchange) <= history_budget)
         .ok_or("工具交换超过后台任务上下文预算。")?;
@@ -417,15 +412,15 @@ mod tests {
                 brain: Arc::new(MockWorkerBrain {
                     calls: AtomicUsize::new(0),
                 }),
-                tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
+                tool_runner: Arc::new(|_name, _tag, _args, _budget, _cancel| {
                     thread::sleep(Duration::from_millis(40));
-                    ToolExecution {
-                        outcome: Outcome::Observed("hi".into()),
-                        images: vec![ModelImage {
+                    Ok(ToolOutput::Images(
+                        json!({ "outcome": Outcome::Observed("hi".into()) }),
+                        vec![ModelImage {
                             media_type: "image/png",
                             bytes: vec![1, 2, 3],
                         }],
-                    }
+                    ))
                 }),
                 emit: Arc::new(move |ev| {
                     events_sink.lock().unwrap().push(ev);
@@ -489,9 +484,11 @@ mod tests {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_runner = Arc::clone(&calls);
-        exhausted.tool_runner = Arc::new(move |_, _, _, _| {
+        exhausted.tool_runner = Arc::new(move |_, _, _, _, _| {
             calls_for_runner.fetch_add(1, Ordering::Relaxed);
-            Outcome::Observed("hi".into()).into()
+            Ok(ToolOutput::Value(
+                json!({ "outcome": Outcome::Observed("hi".into()) }),
+            ))
         });
         mgr.spawn(2, exhausted).unwrap();
         let result = mgr
@@ -534,11 +531,13 @@ mod tests {
                 brain: Arc::new(MockWorkerBrain {
                     calls: AtomicUsize::new(0),
                 }),
-                tool_runner: Arc::new(|_name, _tag, _args, _cancel| {
+                tool_runner: Arc::new(|_name, _tag, _args, _budget, _cancel| {
                     while !_cancel.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    Outcome::Failed("cancelled".into()).into()
+                    Ok(ToolOutput::Value(
+                        json!({ "outcome": Outcome::Failed("cancelled".into()) }),
+                    ))
                 }),
                 emit: Arc::new(|_| {}),
                 notify_done: Arc::new(|| {}),

@@ -186,7 +186,7 @@ impl Hands {
             ),
             builtin_spec(
                 "dispatch",
-                "派发一个独立的后台执行体（aja）并行处理耗时或多步骤工作（如修改代码、编译构建、运行 apply.sh、多源数据抓取与分析）。立即返回 aja_id，绝不阻塞当前对话。任务完成后会自动回传结果。",
+                "派发一个后台执行体（aja）并行处理耗时或多步骤工作。后台与对话共享同一份事实日志，可用 read/search 查阅完整上下文。立即返回 aja_id，绝不阻塞当前对话；完成后自动回传结果。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -201,7 +201,7 @@ impl Hands {
             ),
             builtin_spec(
                 "aja_status",
-                "查看当前运行中及近期后台任务（aja）的状态、进度与摘要。",
+                "查看当前运行中及近期后台任务（aja）的状态、进度与摘要；指定 aja_id 时附带日志中的完整执行轨迹。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -250,7 +250,10 @@ impl Hands {
     }
 
     pub fn worker_tools(&self) -> Vec<ToolSpec> {
-        let mut specs = Vec::new();
+        let mut specs = Self::builtin_tools(false)
+            .into_iter()
+            .filter(|spec| matches!(spec.name.as_str(), "read" | "search"))
+            .collect::<Vec<_>>();
         self.append_capability_tools(&mut specs);
         specs
     }

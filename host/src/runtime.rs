@@ -26,6 +26,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod background;
 mod capabilities;
 mod recall;
 mod turn;
@@ -162,7 +163,7 @@ pub struct HostRuntime {
     resources_dir: Option<PathBuf>,
     _instance_lock: fs::File,
     eja: eja,
-    recall: recall::Recall,
+    recall: Arc<Mutex<recall::Recall>>,
     config: HostConfig,
     capabilities_bytes: Option<Vec<u8>>,
     sandbox: Sandbox,
@@ -264,7 +265,7 @@ impl HostRuntime {
             resources_dir,
             _instance_lock: instance_lock,
             eja,
-            recall: recall::Recall::new(memory),
+            recall: Arc::new(Mutex::new(recall::Recall::new(memory))),
             config,
             capabilities_bytes,
             sandbox,
@@ -305,6 +306,12 @@ impl HostRuntime {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    fn recall_lock(&self) -> eja_core::Result<std::sync::MutexGuard<'_, recall::Recall>> {
+        self.recall
+            .lock()
+            .map_err(|_| eja_core::Error::Storage("检索状态锁异常".into()))
+    }
+
     pub fn run(
         &mut self,
         sender: Sender<Result<HostCommand, String>>,
@@ -316,7 +323,9 @@ impl HostRuntime {
         self.start_capability_discovery();
         self.drain_commands(false);
         self.process_pending_turn();
-        self.recall.warm(&self.eja);
+        if let Ok(mut recall) = self.recall_lock() {
+            recall.warm(&self.eja);
+        }
         while !self.shutting_down && (!self.input_closed || self.discovery.is_some()) {
             if self.drain_aja_completions() && self.retry_at.is_none() {
                 self.process_pending_turn();
@@ -568,7 +577,7 @@ impl HostRuntime {
                 .lock()
                 .map(|hands| hands.capability_statuses())
                 .unwrap_or_default(),
-            stream: build_stream(&entries, &proactive_replies),
+            stream: build_stream(&self.eja, &entries, &proactive_replies),
             concerns,
             wakes: watch::pending_wakes(&self.eja).unwrap_or_default(),
         }
@@ -618,7 +627,7 @@ impl HostRuntime {
             start = start.saturating_sub(span).max(0);
             span = span.saturating_mul(2);
             match self.eja.entries_after(start, through) {
-                Ok(entries) => items = build_stream(&entries, &proactive),
+                Ok(entries) => items = build_stream(&self.eja, &entries, &proactive),
                 Err(err) => return reply(json!({ "event": "error", "message": err.to_string() })),
             }
             items.retain(|item| item.id < before);
@@ -790,7 +799,11 @@ fn open_memory(index_path: &Path, resources_dir: Option<&Path>) -> MemoryIndex {
     MemoryIndex::keyword()
 }
 
-fn build_stream(entries: &[Entry], proactive_replies: &HashSet<Id>) -> Vec<StreamItem> {
+fn build_stream(
+    journal: &eja,
+    entries: &[Entry],
+    proactive_replies: &HashSet<Id>,
+) -> Vec<StreamItem> {
     let mut returns = HashMap::new();
     for entry in entries {
         if let Fact::Returned { action, outcome } = &entry.fact {
@@ -799,6 +812,9 @@ fn build_stream(entries: &[Entry], proactive_replies: &HashSet<Id>) -> Vec<Strea
     }
     let mut items = Vec::new();
     for entry in entries {
+        if state::is_background_entry(journal, entry) {
+            continue;
+        }
         match &entry.fact {
             Fact::Noticed { text, .. } | Fact::Said { text } => {
                 let kind = match entry.fact {
@@ -1525,7 +1541,10 @@ for line in sys.stdin:
         host.save_config(configured(vec![]));
 
         let ToolOutput::Value(dispatched) = host
-            .dispatch_aja(&json!({"title": "check", "goal": "verify", "max_steps": 1}))
+            .dispatch_aja(
+                0,
+                &json!({"title": "check", "goal": "verify", "max_steps": 1}),
+            )
             .unwrap()
         else {
             panic!("expected dispatch result");
@@ -1555,6 +1574,182 @@ for line in sys.stdin:
         state::record_aja_completion(journal, action, Outcome::Observed("".into()), report)
             .unwrap();
         assert_eq!(journal.revision().unwrap(), head);
+    }
+
+    #[test]
+    fn background_reads_shared_journal_and_exposes_its_trace() {
+        struct TraceBrain {
+            trigger: Id,
+            prompt: Mutex<String>,
+            tools: Mutex<Vec<String>>,
+        }
+        impl Brain for TraceBrain {
+            fn complete(
+                &self,
+                _: &ProviderConfig,
+                _: &str,
+                system: &str,
+                messages: &[Value],
+                tools: &[ToolSpec],
+            ) -> Result<ModelReply, String> {
+                if !system.contains("后台执行体") {
+                    return Ok(text_reply("主回复"));
+                }
+                let step = messages
+                    .iter()
+                    .filter(|message| message["role"] == "assistant")
+                    .count();
+                if step == 0 {
+                    *self.prompt.lock().unwrap() =
+                        messages[0]["content"].as_str().unwrap_or_default().into();
+                    self.tools
+                        .lock()
+                        .unwrap()
+                        .extend(tools.iter().map(|tool| tool.name.clone()));
+                    return Ok(tool_reply("r1", "read", json!({ "fact": self.trigger })));
+                }
+                if step == 1 {
+                    return Ok(tool_reply(
+                        "s1",
+                        "search",
+                        json!({ "cue": "SEARCH-NEEDLE" }),
+                    ));
+                }
+                Ok(text_reply("后台核验完成"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("eja");
+        let mut rt = open_runtime(data.clone(), MockBrain::chat());
+        rt.save_config(configured(vec![]));
+        let needle = rt
+            .eja
+            .notice(Source::World, "SEARCH-NEEDLE 正文已保存")
+            .unwrap();
+        let trigger = rt
+            .eja
+            .notice(Source::Person, "TRIGGER-CONTEXT 请处理全文")
+            .unwrap();
+        let brain = Arc::new(TraceBrain {
+            trigger,
+            prompt: Mutex::new(String::new()),
+            tools: Mutex::new(Vec::new()),
+        });
+        rt.brain = brain.clone();
+
+        let ToolOutput::Value(dispatched) = rt
+            .dispatch_aja(
+                trigger,
+                &json!({
+                    "title": "共享日志核验",
+                    "goal": "读取触发事实并检索正文",
+                    "max_steps": 3
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected dispatch result");
+        };
+        let aja_id = dispatched["aja_id"].as_i64().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rt.drain_aja_completions() {
+            assert!(Instant::now() < deadline, "background did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(brain
+            .prompt
+            .lock()
+            .unwrap()
+            .contains("TRIGGER-CONTEXT 请处理全文"));
+        let tools = brain.tools.lock().unwrap();
+        assert!(tools.iter().any(|name| name == "read"));
+        assert!(tools.iter().any(|name| name == "search"));
+        assert!(!tools
+            .iter()
+            .any(|name| matches!(name.as_str(), "dispatch" | "keep" | "wake")));
+        drop(tools);
+
+        assert_eq!(rt.eja.read(aja_id).unwrap().cause, Some(trigger));
+        let entries = rt
+            .eja
+            .entries_for_cause(aja_id, rt.eja.revision().unwrap())
+            .unwrap();
+        let read = entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.fact, Fact::Acted { capability, .. } if capability == "read")
+            })
+            .expect("read action");
+        let search = entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.fact, Fact::Acted { capability, .. } if capability == "search")
+            })
+            .expect("search action");
+        assert_eq!(read.cause, Some(aja_id));
+        assert_eq!(search.cause, Some(aja_id));
+        assert!(entries.iter().any(|entry| {
+            matches!(
+                &entry.fact,
+                Fact::Returned { action, outcome: Outcome::Observed(text) }
+                    if *action == search.id && search_found(text, needle)
+            )
+        }));
+        let completion = entries
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.fact,
+                    Fact::Noticed { source: Source::World, text } if text.contains("后台核验完成")
+                )
+            })
+            .expect("completion notice");
+        assert_eq!(completion.cause, Some(aja_id));
+
+        let ToolOutput::Value(status) = rt.aja_status(Some(aja_id)).unwrap() else {
+            panic!("expected status result");
+        };
+        let trace = status["trace"].as_array().unwrap();
+        assert!(trace
+            .iter()
+            .any(|entry| entry["fact"]["capability"] == "read"));
+        assert!(trace
+            .iter()
+            .any(|entry| entry["fact"]["capability"] == "search"));
+
+        let stream = rt.snapshot().stream;
+        assert!(stream.iter().any(|item| item.text.contains("后台核验完成")));
+        assert!(stream
+            .iter()
+            .all(|item| item.id != read.id && item.id != search.id));
+        let visible =
+            state::entries_for_turn(&rt.eja, 0, rt.eja.revision().unwrap(), trigger).unwrap();
+        assert!(visible
+            .iter()
+            .all(|entry| entry.id != read.id && entry.id != search.id));
+
+        drop(rt);
+        let reopened = open_runtime(data, MockBrain::chat());
+        let ToolOutput::Value(status) = reopened.aja_status(Some(aja_id)).unwrap() else {
+            panic!("expected persisted status result");
+        };
+        assert!(status["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["fact"]["capability"] == "search"));
+    }
+
+    fn search_found(text: &str, needle: Id) -> bool {
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .is_some_and(|value| {
+                value["matches"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|id| id.as_i64() == Some(needle)))
+            })
     }
 
     #[test]
@@ -2927,7 +3122,7 @@ for line in sys.stdin:
         let said = eja.say("已经执行并核验。").unwrap();
         let acted = eja.act(said, "check", json!({})).unwrap().id;
         let observed = eja.finish(acted, Outcome::Observed("ok".into())).unwrap();
-        let stream = build_stream(&eja.recent(10).unwrap(), &HashSet::new());
+        let stream = build_stream(&eja, &eja.recent(10).unwrap(), &HashSet::new());
         assert_eq!(stream.len(), 2);
         assert!(stream[0].outcome_status.is_none() && stream[0].receipt_id.is_none());
         assert_eq!(stream[1].outcome_status.as_deref(), Some("observed"));

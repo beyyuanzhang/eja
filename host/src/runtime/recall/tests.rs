@@ -17,7 +17,7 @@ impl HostRuntime {
         budget: usize,
         trace: Option<&mut SearchTurn>,
     ) -> Result<Value> {
-        self.recall
+        self.recall_lock()?
             .search(&self.eja, query, provider, budget, trace)
     }
 
@@ -28,7 +28,7 @@ impl HostRuntime {
         receipt: Id,
         provider: &ProviderKind,
     ) -> Result<()> {
-        self.recall
+        self.recall_lock()?
             .learn(&self.eja, trigger, trace, receipt, provider)
     }
 
@@ -249,7 +249,7 @@ fn independent_receipt_rejects_a_draft_route_and_commits_the_shared_route() {
     assert_eq!(current, change);
     assert_eq!(key("ROOT"), key(" root？"));
     assert!(trace.stale.contains(&(key("ROOT"), version)));
-    rt.recall.settle(&rt.eja, &trace).unwrap();
+    rt.recall_lock().unwrap().settle(&rt.eja, &trace).unwrap();
     assert!(active(&rt, "ROOT").is_none());
 }
 

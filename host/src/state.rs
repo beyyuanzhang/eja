@@ -81,9 +81,25 @@ fn find_trigger(
     Ok(None)
 }
 
+pub fn is_background_entry(eja: &eja, entry: &Entry) -> bool {
+    if !matches!(entry.fact, Fact::Acted { .. } | Fact::Returned { .. }) {
+        return false;
+    }
+    let Some(cause) = entry.cause else {
+        return false;
+    };
+    matches!(
+        eja.read(cause).map(|parent| parent.fact),
+        Ok(Fact::Acted { capability, .. }) if capability == "dispatch"
+    )
+}
+
 pub fn entries_for_turn(eja: &eja, after: Id, through: Id, trigger: Id) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in eja.entries_after(after, through)? {
+        if is_background_entry(eja, &entry) {
+            continue;
+        }
         if entry.id <= trigger || is_trigger_entry(&entry, &|key| eja.get_meta(key))?.is_none() {
             entries.push(entry);
         }
@@ -107,7 +123,7 @@ fn finish_aja(tx: &Tx<'_>, action: Id, outcome: Outcome, text: &str) -> Result<(
         return Ok(());
     }
     tx.finish(action, outcome)?;
-    let id = tx.notice(Source::World, text)?;
+    let id = tx.notice_with_cause(Source::World, text, Some(action))?;
     tx.set_meta(&format!("aja.done.{id}"), "1")
 }
 

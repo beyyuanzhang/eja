@@ -128,6 +128,8 @@ pub struct Entry {
     pub id: Id,
     pub at: Timestamp,
     pub fact: Fact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Id>,
 }
 
 /// A retrieved fact paired with its latest superseding update (receipt or concern edit), if any.

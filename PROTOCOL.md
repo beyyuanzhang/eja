@@ -17,9 +17,9 @@ eja-host --daemon --data-dir "<data_dir>"
 
 - 内核与用户数据使用同级目录。数据目录名为 `eja` 时，内核目录为 `ai.eja.kernel`，其他目录名追加 `.kernel`。
 - 内核目录保存 `subject.db`、`config.json`、HTTP MCP OAuth 凭证 `oauth.json`、单实例锁 `host.lock`（以及启用语义编码器时按需生成的衍生缓存 `memory.db`）。macOS Seatbelt 限制 Shell、exec 插件和 stdio MCP 进程访问该目录。
-- `subject.db` 保存主体事实日志与宿主元数据。用户消息、普通唤醒与守望命中均按事实 ID 处理。命中时，宿主原子地写入世界观察并排入主动回合。回复与回合进度原子结算。
-- 宿主在恢复时按照已保存的回合游标继续处理，将中断的执行记为未知。主体只接受 v4 日志格式。语义缓存会校验编码器与日志，失效时重建。
-- 后台任务 ID 对应派发动作的事实 ID。`max_steps` 由 eja 按任务分配。用完步数仍未汇报时，状态为 `exhausted`，此前调用的工具可能已经生效。派发回执记录报告是否送达，报告单独触发主动回合。宿主异常退出后，未结算任务在恢复时记为未知。
+- `subject.db` 保存主体事实日志与宿主元数据。每条事实可带可选 `cause`（更早事实的 ID），动作回执继承该动作的 `cause`。用户消息、普通唤醒与守望命中均按事实 ID 处理。命中时，宿主原子地写入世界观察并排入主动回合。回复与回合进度原子结算。
+- 宿主在恢复时按照已保存的回合游标继续处理，将中断的执行记为未知。主体使用 v5 日志格式，启动时将 v4 直接加列升级。语义缓存会校验编码器与日志，失效时重建。
+- 后台任务 ID 对应 `dispatch` 动作的事实 ID；该动作以当前触发事实为 `cause`，初始提示在窗口预算内带入触发内容。后台执行体与对话共享同一份 `subject.db`，拥有 `read`、`search` 与已启用能力；其动作和回执都以 `dispatch` 为 `cause` 写入日志，不进入默认对话窗口，但可通过指定 `aja_id` 的 `aja_status` 核验执行轨迹，再按事实 ID 用 `read` 查看原文。`max_steps` 由 eja 按任务分配。用完步数仍未汇报时，状态为 `exhausted`，此前调用的工具可能已经生效。派发回执记录报告是否送达，完成通知以 `dispatch` 为 `cause` 并单独触发主动回合。宿主异常退出后，未结算任务在恢复时记为未知。
 - 模型默认看到的是历史工具动作与回执的简要事实。参数和原文仍可通过 `read` 读取。同一未完成回合在重试或重启后沿用首次处理的日志起点，按当前窗口预算保留本轮回执详情。
 - 宿主通过同一个网关向模型和前端提供能力。宿主使用固定目录句柄读写 `capabilities.json` 和 `outputs/`，并在创建能力数据目录时拒绝沿路径跟随符号链接。能力数据目录是存储约定，进程访问范围由 OS 沙箱决定。关闭能力后，宿主在下一次执行前作废旧工具定义并拒绝该能力的新调用。前端自行决定交互方式，并通过宿主协议调用能力。
 - macOS 本地检查规则按不可变名称持久保存。文件缺失或尚未匹配时，复查不写主体事实，也不调用模型。读取出错时停止守望并报告错误。命中事实可用作结束挂念的证据，只接受在当前挂念版本之后由宿主记录的同一规则命中。关闭挂念后，独立的守望仍按原预约运行。
@@ -58,7 +58,7 @@ eja-host --daemon --data-dir "<data_dir>"
 
 历史分页、配置保存回执、Provider 测试与模型列表、能力调用结果发送给发起请求的客户端。普通状态快照和任务进度向已同步的客户端广播。
 
-- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.17","resources_dir":"/example/resources","status":"idle","status_detail":"在线","data_dir":"/example/eja","configured":false,"config":{"providers":[],"judge":{"provider_id":"","model":""},"capabilities":[]},"capability_statuses":[],"stream":[],"concerns":[],"wakes":[],"ajas":[]}`
+- 状态快照 `{"event":"state","protocol_version":3,"kernel_version":"1.0.18","resources_dir":"/example/resources","status":"idle","status_detail":"在线","data_dir":"/example/eja","configured":false,"config":{"providers":[],"judge":{"provider_id":"","model":""},"capabilities":[]},"capability_statuses":[],"stream":[],"concerns":[],"wakes":[],"ajas":[]}`
   `config.providers[].api_key` 始终为空字符串，`has_api_key` 表示是否已保存密钥。工具事件可附带 `outcome_status`、原始回执 ID `receipt_id` 与 `truncated`，这些字段由事实日志生成。`wakes[]` 可附带 `guard`，其中 `checker` 为规则名，`remaining` 为剩余检查次数；省略 `remaining` 表示持续到命中或取消。
 - 历史分页 `{"event":"history","items":[{"id":21,"kind":"person","text":"你好"}],"more":true}`。`items` 与 `stream` 条目格式相同，`more` 表示是否还有更早的日志。
 - 回合内活动 `{"event":"activity","status_detail":"执行 Shell"}`。回合开始和结束仍发送状态快照。

@@ -336,11 +336,11 @@ fn subject_db_rejects_other_schema_versions_without_changing_the_file() -> Resul
 
     let conn = rusqlite::Connection::open(&path)?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     drop(conn);
 
-    for version in [0, 3, 5, 99] {
+    for version in [0, 3, 6, 99] {
         let conn = rusqlite::Connection::open(&path)?;
         conn.pragma_update(None, "user_version", version)?;
         drop(conn);
@@ -348,6 +348,59 @@ fn subject_db_rejects_other_schema_versions_without_changing_the_file() -> Resul
         assert!(matches!(eja::open(&path), Err(Error::Storage(_))));
         assert_eq!(std::fs::read(&path)?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn v4_database_migrates_and_keeps_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("subject.db");
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch(
+            "CREATE TABLE facts (
+                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+                 kind TEXT NOT NULL, ref_id INTEGER, live INTEGER, body TEXT NOT NULL
+             );
+             CREATE TABLE host_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE INDEX facts_open_concerns ON facts(id) WHERE live = 1;
+             CREATE INDEX facts_concern_history ON facts(ref_id, id DESC) WHERE live IS NOT NULL;
+             CREATE INDEX facts_ref ON facts(kind, ref_id, id);
+             INSERT INTO facts(id, at, kind, ref_id, live, body)
+             VALUES(1, 100, 'noticed', NULL, NULL,
+                    '{\"kind\":\"noticed\",\"source\":\"person\",\"text\":\"old\"}');
+             PRAGMA user_version = 4;",
+        )?;
+    }
+    let eja = eja::open(&path)?;
+    assert_eq!(eja.read(1)?.cause, None);
+    let child = eja.transaction(|tx| tx.notice_with_cause(Source::World, "new", Some(1)))?;
+    assert_eq!(eja.read(child)?.cause, Some(1));
+    let conn = rusqlite::Connection::open(&path)?;
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, 5);
+    Ok(())
+}
+
+#[test]
+fn cause_links_are_validated_and_receipts_inherit_them() -> Result<()> {
+    let eja = eja::open(":memory:")?;
+    let root = eja.notice(Source::Person, "root")?;
+    assert!(matches!(
+        eja.transaction(|tx| tx.notice_with_cause(Source::World, "orphan", Some(99))),
+        Err(Error::Invalid(_))
+    ));
+    let child = eja.transaction(|tx| tx.notice_with_cause(Source::World, "child", Some(root)))?;
+    let action = eja
+        .transaction(|tx| tx.act_with_cause("shell", json!({"command": "echo hi"}), Some(root)))?;
+    let receipt = eja.finish(action.id, Outcome::Observed("hi".into()))?;
+    assert_eq!(receipt.cause, Some(root));
+    let linked: Vec<_> = eja
+        .entries_for_cause(root, eja.revision()?)?
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(linked, vec![child, action.id, receipt.id]);
     Ok(())
 }
 

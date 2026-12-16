@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const UNFINISHED_ACTIONS_SQL: &str = "SELECT action.id FROM facts AS action
     WHERE action.kind = 'acted'
       AND NOT EXISTS (
@@ -33,10 +33,18 @@ fn now_on(conn: &Connection, clock: &(dyn Fn() -> Timestamp + Send)) -> Result<T
 }
 
 fn read_on(conn: &Connection, id: Id) -> Result<Entry> {
-    let Some((at, body)) = conn
-        .query_row("SELECT at, body FROM facts WHERE id = ?1", [id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+    let Some((at, body, cause)) = conn
+        .query_row(
+            "SELECT at, body, cause FROM facts WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Id>>(2)?,
+                ))
+            },
+        )
         .optional()?
     else {
         return Err(Error::invalid("unknown fact id"));
@@ -45,6 +53,7 @@ fn read_on(conn: &Connection, id: Id) -> Result<Entry> {
         id,
         at: Timestamp(at),
         fact: serde_json::from_str(&body)?,
+        cause,
     })
 }
 
@@ -59,14 +68,16 @@ fn query_entries(
             r.get::<_, Id>(0)?,
             Timestamp(r.get::<_, i64>(1)?),
             r.get::<_, String>(2)?,
+            r.get::<_, Option<Id>>(3)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, at, body) = row?;
+        let (id, at, body, cause) = row?;
         Ok(Entry {
             id,
             at,
             fact: serde_json::from_str(&body)?,
+            cause,
         })
     })
     .collect()
@@ -78,8 +89,20 @@ fn entries_after_on(conn: &Connection, after: Id, through: Id) -> Result<Vec<Ent
     }
     query_entries(
         conn,
-        "SELECT id, at, body FROM facts WHERE id > ?1 AND id <= ?2 ORDER BY id ASC",
+        "SELECT id, at, body, cause FROM facts WHERE id > ?1 AND id <= ?2 ORDER BY id ASC",
         params![after, through],
+    )
+}
+
+fn entries_for_cause_on(conn: &Connection, cause: Id, through: Id) -> Result<Vec<Entry>> {
+    if through <= 0 {
+        return Ok(Vec::new());
+    }
+    query_entries(
+        conn,
+        "SELECT id, at, body, cause FROM facts
+         WHERE cause = ?1 AND id <= ?2 ORDER BY id ASC",
+        params![cause, through],
     )
 }
 
@@ -141,14 +164,26 @@ fn insert_fact(
     fact: &Fact,
     ref_id: Option<Id>,
     live: Option<bool>,
+    cause: Option<Id>,
 ) -> Result<Id> {
     let body = serde_json::to_string(fact)?;
     if body.len() > FACT_BYTES {
         return Err(Error::invalid("fact exceeds the byte budget"));
     }
+    if let Some(cause) = cause {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts WHERE id = ?1)",
+            [cause],
+            |r| r.get(0),
+        )?;
+        if cause <= 0 || !exists {
+            return Err(Error::invalid("cause must reference an existing fact"));
+        }
+    }
     Ok(conn.query_row(
-        "INSERT INTO facts(at, kind, ref_id, live, body) VALUES(?1, ?2, ?3, ?4, ?5) RETURNING id",
-        params![at.as_unix(), fact.kind_name(), ref_id, live, body],
+        "INSERT INTO facts(at, kind, ref_id, live, body, cause)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        params![at.as_unix(), fact.kind_name(), ref_id, live, body, cause],
         |r| r.get(0),
     )?)
 }
@@ -230,6 +265,10 @@ impl Tx<'_> {
         entries_after_on(&self.tx, after, through)
     }
 
+    pub fn entries_for_cause(&self, cause: Id, through: Id) -> Result<Vec<Entry>> {
+        entries_for_cause_on(&self.tx, cause, through)
+    }
+
     pub fn evidence(&self, id: Id) -> Result<Evidence> {
         evidence_at_on(&self.tx, id, self.revision()?)
     }
@@ -255,6 +294,15 @@ impl Tx<'_> {
     }
 
     pub fn notice(&self, source: Source, text: impl Into<String>) -> Result<Id> {
+        self.notice_with_cause(source, text, None)
+    }
+
+    pub fn notice_with_cause(
+        &self,
+        source: Source,
+        text: impl Into<String>,
+        cause: Option<Id>,
+    ) -> Result<Id> {
         let at = self.now()?;
         insert_fact(
             &self.tx,
@@ -265,6 +313,7 @@ impl Tx<'_> {
             },
             None,
             None,
+            cause,
         )
     }
 
@@ -274,7 +323,7 @@ impl Tx<'_> {
             return Err(Error::invalid("reply requires non-empty text"));
         }
         let at = self.now()?;
-        insert_fact(&self.tx, at, &Fact::Said { text }, None, None)
+        insert_fact(&self.tx, at, &Fact::Said { text }, None, None, None)
     }
 
     pub fn keep(&self, concern: Option<Id>, text: impl Into<String>) -> Result<Entry> {
@@ -293,8 +342,13 @@ impl Tx<'_> {
                 .ok_or_else(|| Error::Storage("journal id exhausted".into()))?,
         };
         let fact = Fact::Kept { concern, text };
-        let id = insert_fact(&self.tx, at, &fact, Some(concern), Some(true))?;
-        Ok(Entry { id, at, fact })
+        let id = insert_fact(&self.tx, at, &fact, Some(concern), Some(true), None)?;
+        Ok(Entry {
+            id,
+            at,
+            fact,
+            cause: None,
+        })
     }
 
     pub fn release(&self, concern: Id) -> Result<Entry> {
@@ -312,11 +366,25 @@ impl Tx<'_> {
             concern,
             witness_fact_id,
         };
-        let id = insert_fact(&self.tx, at, &fact, Some(concern), Some(false))?;
-        Ok(Entry { id, at, fact })
+        let id = insert_fact(&self.tx, at, &fact, Some(concern), Some(false), None)?;
+        Ok(Entry {
+            id,
+            at,
+            fact,
+            cause: None,
+        })
     }
 
     pub fn act(&self, capability: impl Into<String>, input: Value) -> Result<Call> {
+        self.act_with_cause(capability, input, None)
+    }
+
+    pub fn act_with_cause(
+        &self,
+        capability: impl Into<String>,
+        input: Value,
+        cause: Option<Id>,
+    ) -> Result<Call> {
         let capability = capability.into();
         if capability.is_empty() {
             return Err(Error::invalid("action requires a non-empty capability"));
@@ -331,6 +399,7 @@ impl Tx<'_> {
             },
             None,
             None,
+            cause,
         )?;
         Ok(Call {
             id,
@@ -341,7 +410,8 @@ impl Tx<'_> {
 
     pub fn finish(&self, action: Id, outcome: Outcome) -> Result<Entry> {
         let fact = bound_receipt_fact(action, outcome)?;
-        if !matches!(read_on(&self.tx, action)?.fact, Fact::Acted { .. }) {
+        let action_entry = read_on(&self.tx, action)?;
+        if !matches!(action_entry.fact, Fact::Acted { .. }) {
             return Err(Error::invalid("outcome needs an action id"));
         }
         let encoded = serde_json::to_string(&fact)?;
@@ -376,8 +446,14 @@ impl Tx<'_> {
             }
         }
         let at = self.now()?;
-        let id = insert_fact(&self.tx, at, &fact, Some(action), None)?;
-        Ok(Entry { id, at, fact })
+        let cause = action_entry.cause;
+        let id = insert_fact(&self.tx, at, &fact, Some(action), None, cause)?;
+        Ok(Entry {
+            id,
+            at,
+            fact,
+            cause,
+        })
     }
 }
 
@@ -468,13 +544,18 @@ impl eja {
         entries_after_on(&self.db, after, through)
     }
 
+    pub fn entries_for_cause(&self, cause: Id, through: Id) -> Result<Vec<Entry>> {
+        entries_for_cause_on(&self.db, cause, through)
+    }
+
     pub fn recent(&self, limit: usize) -> Result<Vec<Entry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         query_entries(
             &self.db,
-            "SELECT id, at, body FROM (SELECT id, at, body FROM facts ORDER BY id DESC LIMIT ?1)
+            "SELECT id, at, body, cause
+             FROM (SELECT id, at, body, cause FROM facts ORDER BY id DESC LIMIT ?1)
              ORDER BY id ASC",
             [limit as i64],
         )
@@ -515,7 +596,7 @@ impl eja {
         }
         let mut entries = query_entries(
             &self.db,
-            "SELECT r.id, r.at, r.body
+            "SELECT r.id, r.at, r.body, r.cause
              FROM facts AS r
              WHERE r.kind = 'returned'
                AND r.id <= ?1
@@ -545,34 +626,41 @@ impl eja {
 fn initialize_schema(db: &Connection) -> Result<()> {
     let schema_version =
         |conn: &Connection| conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0));
-    match schema_version(db)? {
-        SCHEMA_VERSION => return Ok(()),
-        0 => {}
-        version => return Err(unsupported_schema(version)),
+    if schema_version(db)? == SCHEMA_VERSION {
+        return Ok(());
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     match schema_version(&tx)? {
         SCHEMA_VERSION => return Ok(()),
-        0 => {}
+        0 => {
+            let populated =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?;
+            if populated {
+                return Err(unsupported_schema(0));
+            }
+            tx.execute_batch(&format!(
+                "CREATE TABLE facts (
+                     id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+                     kind TEXT NOT NULL, ref_id INTEGER, live INTEGER,
+                     body TEXT NOT NULL, cause INTEGER
+                 );
+                 CREATE TABLE host_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE INDEX facts_open_concerns ON facts(id) WHERE live = 1;
+                 CREATE INDEX facts_concern_history ON facts(ref_id, id DESC) WHERE live IS NOT NULL;
+                 CREATE INDEX facts_ref ON facts(kind, ref_id, id);
+                 CREATE INDEX facts_cause ON facts(cause, id) WHERE cause IS NOT NULL;
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?;
+        }
+        4 => tx.execute_batch(
+            "ALTER TABLE facts ADD COLUMN cause INTEGER;
+             CREATE INDEX facts_cause ON facts(cause, id) WHERE cause IS NOT NULL;
+             PRAGMA user_version = 5;",
+        )?,
         version => return Err(unsupported_schema(version)),
     }
-    let populated = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
-        row.get::<_, bool>(0)
-    })?;
-    if populated {
-        return Err(unsupported_schema(0));
-    }
-    tx.execute_batch(&format!(
-        "CREATE TABLE facts (
-             id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
-             kind TEXT NOT NULL, ref_id INTEGER, live INTEGER, body TEXT NOT NULL
-         );
-         CREATE TABLE host_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE INDEX facts_open_concerns ON facts(id) WHERE live = 1;
-         CREATE INDEX facts_concern_history ON facts(ref_id, id DESC) WHERE live IS NOT NULL;
-         CREATE INDEX facts_ref ON facts(kind, ref_id, id);
-         PRAGMA user_version = {SCHEMA_VERSION};"
-    ))?;
     tx.commit()?;
     Ok(())
 }
